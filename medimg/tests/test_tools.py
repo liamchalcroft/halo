@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+import types
 
 import numpy as np
 import pytest
@@ -128,7 +129,6 @@ def test_guard_admits_ordinary_analysis(code):
         "from scipy import ndimage",
         "import math",
         "import random",
-        "np.random.rand(480, 480)",
         "raise SystemExit(0)",
         "quit()",
         "raise KeyboardInterrupt",
@@ -139,13 +139,18 @@ def test_guard_admits_ordinary_analysis(code):
         "getattr(np, 'lo' + 'ad')",
         "print(img.__class__)",
         "print(crop_stats.__closure__)",
-        "np.save('x.npy', img)",
-        "np.fromfile('/proc/self/fd/0')",
-        "np.ctypeslib",
         "try:\n    1 / 0\nexcept Exception as e:\n    print('{0.args}'.format(e))",
         "g = (i for i in [1])\nprint(g.gi_frame)",
         "__builtins__",
         "from . import radlib",
+        "(lambda: 0).__globals__",
+        "().__class__.__mro__",
+        "img.tofile('x')",
+        "img[0:2, 0:2].dump('x')",
+        "img.ctypes",
+        "import numpy.lib",
+        "from numpy import fromfile",
+        "from numpy import random",
     ],
 )
 def test_guard_refuses_escapes(code):
@@ -169,6 +174,42 @@ def test_guard_refuses_escapes(code):
 )
 def test_guard_refuses_rebinding_img_or_a_helper(code):
     assert "cannot be assigned, deleted or redefined" in find_forbidden_construct(code)
+
+
+@pytest.mark.parametrize(
+    ("code", "missing"),
+    [
+        ("np.load('slice.b64')", "np.load"),
+        ("np.lib.npyio", "np.lib"),
+        ("np.ctypeslib", "np.ctypeslib"),
+        ("np.testing", "np.testing"),
+        ("np.f2py", "np.f2py"),
+        ("np.fromfile('/proc/self/environ')", "np.fromfile"),
+        ("np.save('x.npy', img)", "np.save"),
+        ("np.random.rand(480, 480)", "np.random"),
+        ("np.linalg.inv(np.eye(2))", "np.linalg.inv"),
+        ("import numpy\nnumpy.memmap('slice.b64')", "np.memmap"),
+    ],
+)
+def test_numpy_outside_the_allowlist_is_missing_at_run_time(workdir, code, missing):
+    assert find_forbidden_construct(code) is None
+    outcome = run_cell(workdir, code)
+    assert not outcome.ok
+    assert f"AttributeError: {missing} is not available in this tool" in outcome.observation
+
+
+def test_numpy_allowlist_exposes_no_modules_and_cannot_be_patched(workdir):
+    proxy = tools.numpy_allowlist()
+    public = {name for name in dir(proxy) if not name.startswith("_")}
+    assert public == set(tools.NUMPY_NAMES) | {"linalg"}
+    assert not any(isinstance(getattr(proxy, name), types.ModuleType) for name in public)
+    with pytest.raises(AttributeError, match="read-only"):
+        proxy.mean = print
+    outcome = run_cell(
+        workdir,
+        "import numpy\nfrom numpy import median, linalg\nprint(numpy.median(img[0:4, 0:4]) == median(img[0:4, 0:4]), linalg.norm([3, 4]))",
+    )
+    assert outcome.ok and outcome.observation == "True 5.0"
 
 
 def test_guard_lets_syntax_errors_fail_in_the_cell():
@@ -223,7 +264,11 @@ def test_early_exit_is_refused_before_anything_runs(workdir):
 
 def test_runner_refuses_guarded_code_itself(workdir):
     outcome = run_cell(workdir, "import os\nprint(os.listdir('.'))")
-    assert not outcome.ok and outcome.observation.startswith("Error: only") and outcome.regions == ()
+    assert (
+        not outcome.ok
+        and outcome.observation.startswith("Error: imports are limited to numpy")
+        and outcome.regions == ()
+    )
 
 
 def test_printed_fake_log_cannot_replace_the_real_one(workdir):

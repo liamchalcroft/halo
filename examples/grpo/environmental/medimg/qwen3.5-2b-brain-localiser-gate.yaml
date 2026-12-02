@@ -20,6 +20,7 @@ max_turns: 4
 environment_kwargs:
   gold_field: boxes
   sandbox_backend: local  # unconfined: bubblewrap does not run under gVisor (Modal)
+  allow_unisolated_sandbox: true  # gate run only: no secrets in the trainer environment
 rewards:
   - source: environment
 

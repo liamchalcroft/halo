@@ -1,17 +1,19 @@
 """The ``brain_localiser`` environment: one 2D brain MRI slice on the first user turn, a sandboxed ``python`` tool over
-the full-resolution slice whose reads are logged as inspected regions, and the process reward of
-the reward R = outcome_weight * O + evidence_weight * E of :mod:`medimg.env.rewards`. Coverage, bilateral search,
-satisfaction of search and per-turn credit (``info["turn_credit"]``) are logged, never rewarded. Gold boxes stay in the
-host's context, never in the sandbox."""
+the full-resolution slice whose literal, executed reads are credited as inspections, and the reward
+R = outcome_weight * O + evidence_weight * E of :mod:`medimg.env.rewards`. Coverage, bilateral search, satisfaction of
+search and per-turn credit (``info["turn_credit"]``) are logged, never rewarded. Gold boxes stay in the host's context,
+never in the sandbox, and the sandbox must confine its program unless the run opts out."""
 
 import base64
 import io
+import logging
 from typing import Any
 
 import numpy as np
 from PIL import Image
 
-from halo.config_validation import require_finite
+from halo.config_validation import require_bool, require_finite
+from halo.env import env_str
 from halo.environments.episodes.episode_keys import (
     COMPLETED_KEY,
     CONTEXT_KEY,
@@ -24,10 +26,16 @@ from halo.environments.episodes.messages import Trajectory
 from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
 from halo.environments.registry import register_environment
 from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecutor, SandboxSession
-from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
+from halo.environments.sandbox.factory import build_sandbox
+from halo.environments.sandbox.modal_sandbox import require_modal
 from halo.environments.sandbox.repl import format_sandbox_repl_output
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
 from medimg.env import rewards, tools
+
+logger = logging.getLogger(__name__)
+
+# What the cell library needs in a Modal sandbox, pinned to the versions of Halo's lock.
+SANDBOX_PACKAGES = ("numpy==2.4.6", "scipy==1.17.1")
 
 SYSTEM_PROMPT = f"""You are a neuroradiologist reading a single 2D brain MRI slice for focal lesions. The image is \
 {rewards.FRAME_SIZE} x {rewards.FRAME_SIZE} pixels; coordinates are pixels in that frame, origin at the top-left, x to \
@@ -35,9 +43,10 @@ the right (columns), y down (rows).
 
 The `python` tool runs a fresh Python process per call (nothing persists between calls) in which:
 - `img` is the slice as a {rewards.FRAME_SIZE} x {rewards.FRAME_SIZE} float array in [0, 1], indexed img[y, x].
-- `np` is numpy, the only module you may import; numpy.random, files, the operating system, exiting early and names \
-starting with an underscore are unavailable, and a call that tries them fails. `img` and the helper names cannot be \
-reassigned or deleted.
+- `np` is a subset of numpy: array creation and reshaping, reductions, sorting, where/nonzero, percentile, histogram, \
+elementwise math and np.linalg.norm. It is the only import (`import numpy` gives the same subset); numpy.random, other \
+numpy submodules, files, the operating system, exiting early and names starting with an underscore are unavailable, and \
+a call that tries them fails. `img` and the helper names cannot be reassigned or deleted.
 - Helpers, with boxes as x1, y1, x2, y2 (x2 and y2 exclusive), each returning a small dict to print:
   crop_stats(x1, y1, x2, y2): intensity statistics of a box, with a z-score against the whole head.
   symmetry_diff(x1, y1, x2, y2): the box against its mirror across the estimated midline; with no arguments, the two \
@@ -71,6 +80,19 @@ def decode_slice(data_uri: str, size: int) -> tuple[np.ndarray, bool]:
     if resized:
         image = image.resize((size, size), Image.Resampling.BILINEAR)
     return np.asarray(image, np.uint8), resized
+
+
+def build_modal_image() -> Any:
+    """Debian slim Python 3.12 with ``SANDBOX_PACKAGES``: the image the modal backend's default lacks numpy for."""
+    return require_modal().Image.debian_slim(python_version="3.12").pip_install(*SANDBOX_PACKAGES)
+
+
+def resolve_sandbox_options(backend: str | None, options: dict | None) -> dict:
+    """``options`` for the resolved backend; on ``modal`` the cell's image unless the run names one."""
+    options = dict(options or {})
+    if (backend or env_str("HALO_SANDBOX_BACKEND") or "local").lower() == "modal" and "image" not in options:
+        options["image"] = build_modal_image()
+    return options
 
 
 def panel_frame(anatomy: rewards.Anatomy) -> dict:
@@ -114,8 +136,10 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         sandbox_backend: str | None = None,
         sandbox_url: str | None = None,
         sandbox_options: dict | None = None,
+        allow_unisolated_sandbox: bool = False,
         **kwargs,
     ):
+        require_bool(type(self).__name__, allow_unisolated_sandbox=allow_unisolated_sandbox)
         require_finite(
             type(self).__name__,
             ge=0,
@@ -130,9 +154,24 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
                 "stay in [0, 1]. Lower either weight."
             )
         require_finite(type(self).__name__, gt=0, code_timeout=code_timeout)
-        self.sandbox = sandbox or build_sandbox(backend=sandbox_backend, url=sandbox_url, **(sandbox_options or {}))
+        self.sandbox = sandbox or build_sandbox(
+            backend=sandbox_backend, url=sandbox_url, **resolve_sandbox_options(sandbox_backend, sandbox_options)
+        )
         self._owns_sandbox = sandbox is None
-        warn_if_unisolated(self.sandbox, type(self).__name__)
+        if not self.sandbox.isolated:
+            if not allow_unisolated_sandbox:
+                raise ValueError(
+                    f"{type(self).__name__} runs model-written code, and the {type(self.sandbox).__name__} backend "
+                    "does not confine it: it could read the trainer's files and the environment variables of its "
+                    "processes. Use sandbox_backend: modal (or bubblewrap without network), or set "
+                    "allow_unisolated_sandbox: true for a trusted test run."
+                )
+            logger.warning(
+                "%s: allow_unisolated_sandbox is set, so model-written code runs on %s without confinement and can "
+                "read this host's files and secrets. Never train this way with credentials in the environment.",
+                type(self).__name__,
+                type(self.sandbox).__name__,
+            )
         registry = NativeToolRegistry().register(
             NativeTool(
                 name="python",
@@ -292,9 +331,9 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             },
             "image_resized": float(resized),
             "mask_fallback": float(anatomy.mask_fallback),
-            "turn_credit_mean": float(np.mean(credit)),
-            "turn_credit_max": float(np.max(credit)),
-            "redundant_turn_fraction": float(np.mean(np.asarray(credit) < 1)),
+            "turn_credit_mean": float(np.mean(credit)) if credit else 0.0,
+            "turn_credit_max": float(np.max(credit)) if credit else 0.0,
+            "redundant_turn_fraction": float(np.mean(np.asarray(credit) < 1)) if credit else 0.0,
         }
         layout = "multipanel" if anatomy.multipanel else "asymmetric" if anatomy.asymmetric else "symmetric"
         trajectory.info.setdefault(EPISODE_SLICES_KEY, {})["layout"] = layout

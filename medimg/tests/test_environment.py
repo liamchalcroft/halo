@@ -51,9 +51,8 @@ def answer(boxes) -> str:
 
 
 def build(**kwargs):
-    config = EnvironmentConfig(
-        environment_type="brain_localiser", environment_kwargs={"sandbox_backend": "local", **kwargs}
-    )
+    options = {"sandbox_backend": "local", "allow_unisolated_sandbox": True, **kwargs}
+    config = EnvironmentConfig(environment_type="brain_localiser", environment_kwargs=options)
     return build_environment("brain_localiser", config.to_env_config())
 
 
@@ -130,7 +129,7 @@ def test_inspections_that_are_not_executed_close_looks_earn_no_evidence(env, cod
 @pytest.mark.parametrize(
     ("code", "message"),
     [
-        ("import math", "Error: only numpy can be imported"),
+        ("import math", "Error: imports are limited to numpy"),
         ("crop_stats(150, 200, 180, 230)\nraise SystemExit(0)", "Error: the name 'SystemExit'"),
         ("img = np.random.rand(480, 480)\nimg[200:230, 150:180]", "Error: the cell rebinds img"),
         ("crop_stats = window\ncrop_stats(150, 200, 180, 230)", "Error: the cell rebinds crop_stats"),
@@ -208,3 +207,30 @@ def test_negative_answer_pays_in_full_only_after_both_sides_are_examined(env):
     assert examined.trajectory.total_reward == pytest.approx(0.98)
     assert env.rollout_metrics(bare.trajectory)["outcome/empty_answer_examined"] == 0.0
     assert env.rollout_metrics(examined.trajectory)["outcome/empty_answer_examined"] == 1.0
+
+
+def test_an_unconfined_sandbox_is_refused_unless_the_run_opts_in(caplog):
+    with pytest.raises(ValueError, match="allow_unisolated_sandbox"):
+        build(allow_unisolated_sandbox=False)
+    with caplog.at_level("WARNING"):
+        build().close()
+    assert "without confinement" in caplog.text
+
+
+def test_modal_options_keep_a_named_image_and_pass_other_backends_through(monkeypatch):
+    assert environment.resolve_sandbox_options("local", {"cpu": 2}) == {"cpu": 2}
+    assert environment.resolve_sandbox_options("modal", {"image": "registry/tag"}) == {"image": "registry/tag"}
+    monkeypatch.setattr(environment, "build_modal_image", lambda: "built")
+    monkeypatch.setenv("HALO_SANDBOX_BACKEND", "modal")
+    assert environment.resolve_sandbox_options(None, None) == {"image": "built"}
+
+
+def test_a_zero_turn_truncated_episode_grades_zero_with_finite_metrics(env):
+    ids, _ = env.reset(["Report any lesions on this slice."], [row_context()])
+    step = env.finalize_truncated(ids)[0]
+    assert step.done and step.truncated
+    assert step.trajectory.total_reward == 0.0
+    assert step.trajectory.info["turn_credit"] == {"u": [], "tokens": [], "weights": []}
+    metrics = env.rollout_metrics(step.trajectory)
+    assert metrics["outcome/turn_credit_mean"] == metrics["outcome/turn_credit_max"] == 0.0
+    assert all(np.isfinite(value) for value in metrics.values())

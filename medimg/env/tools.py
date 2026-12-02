@@ -27,7 +27,7 @@ RUNNER = "import radlib\nradlib.main()\n"
 CELL_NAME = "<cell>"
 NO_OUTPUT = "(no output)"
 ALLOWED_IMPORTS = frozenset({"numpy"})
-IMPORT_REFUSAL = "only numpy can be imported (numpy.random and file I/O are unavailable)"
+IMPORT_REFUSAL = "imports are limited to numpy, which is already `np` (no numpy.random, no files, no submodules)"
 # Builtins that reach files, the interpreter's own state or attributes by string, and the ways to end the process
 # early (an exit skips the statements after it, which the static credit would otherwise count).
 FORBIDDEN_NAMES = frozenset(
@@ -54,8 +54,8 @@ FORBIDDEN_NAMES = frozenset(
         "BaseException",
     }
 )
-# Frame and traceback links (the way to the runner's nonce), file I/O and foreign-code entry points of numpy, and the
-# string formatters that walk attributes outside the syntax tree.
+# Attributes refused on any object: frame and traceback links (the way to the runner's state), the string formatters
+# that walk attributes outside the syntax tree, and the I/O and foreign-memory methods of arrays.
 FORBIDDEN_ATTRIBUTES = frozenset(
     {
         "f_back",
@@ -72,31 +72,152 @@ FORBIDDEN_ATTRIBUTES = frozenset(
         "with_traceback",
         "format",
         "format_map",
-        "ctypes",
-        "ctypeslib",
-        "lib",
-        "testing",
-        "f2py",
-        "load",
-        "save",
-        "savez",
-        "savez_compressed",
-        "savetxt",
-        "loadtxt",
-        "genfromtxt",
-        "fromfile",
         "tofile",
         "dump",
-        "memmap",
-        "DataSource",
-        "os",
-        "sys",
-        "io",
-        "random",
-        "exit",
-        "abort",
+        "dumps",
+        "ctypes",
     }
 )
+# The whole of numpy a cell sees (``np``, and ``import numpy``): pure array, math and statistics functions, constants
+# and dtypes. Nothing here reads or writes files, reaches a module or calls foreign code.
+NUMPY_NAMES = [
+    "array",
+    "asarray",
+    "zeros",
+    "ones",
+    "full",
+    "empty",
+    "zeros_like",
+    "ones_like",
+    "full_like",
+    "arange",
+    "linspace",
+    "meshgrid",
+    "mgrid",
+    "ogrid",
+    "indices",
+    "eye",
+    "stack",
+    "vstack",
+    "hstack",
+    "column_stack",
+    "concatenate",
+    "ravel",
+    "reshape",
+    "transpose",
+    "flip",
+    "fliplr",
+    "flipud",
+    "rot90",
+    "roll",
+    "pad",
+    "tile",
+    "repeat",
+    "squeeze",
+    "expand_dims",
+    "copy",
+    "unique",
+    "diff",
+    "gradient",
+    "cumsum",
+    "cumprod",
+    "sum",
+    "mean",
+    "median",
+    "std",
+    "var",
+    "min",
+    "max",
+    "amin",
+    "amax",
+    "ptp",
+    "prod",
+    "argmin",
+    "argmax",
+    "average",
+    "count_nonzero",
+    "any",
+    "all",
+    "nanmean",
+    "nanmedian",
+    "nanstd",
+    "nanvar",
+    "nanmin",
+    "nanmax",
+    "nansum",
+    "nanpercentile",
+    "nanquantile",
+    "sort",
+    "argsort",
+    "partition",
+    "searchsorted",
+    "where",
+    "argwhere",
+    "nonzero",
+    "flatnonzero",
+    "isclose",
+    "allclose",
+    "isnan",
+    "isfinite",
+    "logical_and",
+    "logical_or",
+    "logical_not",
+    "logical_xor",
+    "maximum",
+    "minimum",
+    "percentile",
+    "quantile",
+    "histogram",
+    "histogram2d",
+    "bincount",
+    "digitize",
+    "corrcoef",
+    "correlate",
+    "convolve",
+    "abs",
+    "absolute",
+    "sqrt",
+    "square",
+    "exp",
+    "log",
+    "log2",
+    "log10",
+    "log1p",
+    "clip",
+    "round",
+    "floor",
+    "ceil",
+    "sign",
+    "sin",
+    "cos",
+    "tan",
+    "arctan2",
+    "hypot",
+    "power",
+    "add",
+    "subtract",
+    "multiply",
+    "divide",
+    "floor_divide",
+    "mod",
+    "dot",
+    "matmul",
+    "outer",
+    "pi",
+    "e",
+    "inf",
+    "nan",
+    "newaxis",
+    "float32",
+    "float64",
+    "int32",
+    "int64",
+    "uint8",
+    "bool_",
+    "set_printoptions",
+    "errstate",
+]
+NUMPY_LINALG_NAMES = ("norm",)
 MAX_LISTED_REGIONS = 8
 # The runner's exit status when the cell raised: the host reads success from the exit status, never from the log.
 CELL_FAILED_EXIT = 3
@@ -414,14 +535,8 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
 
 
 def is_import_allowed(module: str, names: tuple[str, ...] = ()) -> bool:
-    """``import module`` (no ``names``) or ``from module import names``."""
-    if not names:
-        return module in ALLOWED_IMPORTS
-    if all(f"{module}.{name}" in ALLOWED_IMPORTS for name in names):
-        return True
-    return module in ALLOWED_IMPORTS and not any(
-        name == "*" or name.startswith("_") or name in FORBIDDEN_ATTRIBUTES for name in names
-    )
+    """``import numpy`` or ``from numpy import <names of NUMPY_NAMES or linalg>``; both bind the cell's numpy."""
+    return module in ALLOWED_IMPORTS and all(name in NUMPY_NAMES or name == "linalg" for name in names)
 
 
 def _bound_names(tree: ast.Module) -> set[str]:
@@ -609,10 +724,32 @@ def credited_regions(code: str, frame: dict, shape: tuple[int, int]) -> StaticCr
     return StaticCredit(tuple((tool, box) for _, _, tool, box in found[:CREDITED_REGIONS_PER_CELL]), bilateral)
 
 
+class _Namespace:
+    """Attributes copied from ``source``; any other name raises AttributeError naming ``label``."""
+
+    def __init__(self, label: str, source: object, names: tuple[str, ...], **extra: object):
+        object.__setattr__(self, "_label", label)
+        for name in names:
+            object.__setattr__(self, name, getattr(source, name))
+        for name, value in extra.items():
+            object.__setattr__(self, name, value)
+
+    def __getattr__(self, name: str) -> object:
+        raise AttributeError(f"{self._label}.{name} is not available in this tool")
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"{self._label} is read-only in this tool")
+
+
+def numpy_allowlist() -> _Namespace:
+    """The cell's numpy: only ``NUMPY_NAMES``, and ``linalg`` holding only ``NUMPY_LINALG_NAMES``."""
+    return _Namespace("np", np, tuple(NUMPY_NAMES), linalg=_Namespace("np.linalg", np.linalg, NUMPY_LINALG_NAMES))
+
+
 def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level or not is_import_allowed(name, tuple(fromlist or ())):
         raise ImportError(IMPORT_REFUSAL)
-    return builtins.__import__(name, globals, locals, fromlist, level)
+    return numpy_allowlist()
 
 
 def build_namespace(pixels: np.ndarray, frame: dict, record: Record) -> dict:
@@ -621,7 +758,7 @@ def build_namespace(pixels: np.ndarray, frame: dict, record: Record) -> dict:
     return {
         "__builtins__": allowed,
         "__name__": "cell",
-        "np": np,
+        "np": numpy_allowlist(),
         "img": InspectedImage(pixels, record),
         **build_helpers(pixels, frame, record),
     }
