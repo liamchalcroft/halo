@@ -178,6 +178,11 @@ or null tool argument is written `True` or `None`. The file thinks unless `enabl
 Qwen3.5-2B included, whose hub template thinks only when it is true: vLLM derives the switch from the request's level
 ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)), so the trainer's render must think too.
 
+An image run on Qwen3.5 ([Image tasks](../training-methods/async-grpo/README.md#image-tasks)) pins
+`jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja` on the server and the trainer: the same file with the hub's
+image branch restored, so an image part renders `<|vision_start|><|image_pad|><|vision_end|>` where it stands and a
+system turn refuses one. A text conversation renders exactly as under the text file.
+
 A Qwen3.8-27B run pins `jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja`: its hub template cut to text-only tool use,
 with the hub's own effort lines and levels ([Qwen3.8-27B](#qwen38-27b)), `enable_thinking` and `preserve_thinking`,
 except that under `preserve_thinking: false` a turn carrying no reasoning renders no block, where the hub renders an

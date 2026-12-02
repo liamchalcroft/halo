@@ -27,7 +27,7 @@ One YAML, six dataclasses.
 |---|---|
 | `environment_type`, `rewards`, `max_turns`, `environment_kwargs` | `EnvironmentConfig` ([fields](../../reference/configuration-reference.md#environmentconfig)) |
 | Ray, servers and their group port, sync cadence, prefetch, rollout sampling, trust region | `AsyncRolloutConfig` ([fields](../../reference/configuration-reference.md#asyncrolloutconfig)) |
-| Dataset columns, prompt filter, `save_completions`, `reset_sinks` | `EnvironmentalGRPOScriptArguments` |
+| Dataset columns, prompt filter, `save_completions`, `reset_sinks`, the image options | `EnvironmentalGRPOScriptArguments` |
 | Optimizer, batch, `beta`, `num_generations` | TRL `GRPOConfig` |
 | Model id, LoRA, `trust_remote_code` | `ModelArguments` |
 | Parallel sizes | `ParallelismArguments` |
@@ -48,7 +48,8 @@ entry, or an `answer_field` renamed away from `answer`, that names no column rai
 - A message-list `prompt` reduces to its **last `user` turn** in training and the eval runner alike, since the
   environment builds the conversation itself. A content-part list hands over its `text` parts concatenated. A
   conversation with no `user` turn, or whose last `user` turn carries any other part, fails the batch on every rank;
-  the script refuses an image part earlier, while it processes the dataset.
+  the script refuses an image part earlier, while it processes the dataset. Images reach an episode through
+  `images_field` alone ([Image tasks](#image-tasks)).
 - The trainer forces `remove_unused_columns: false` (warning when a config sets it true): pruning would strip `answer`
   and the `context_fields` columns.
 - The environment owns the system turn, the tool schema and the episode's level: there is no `system_prompt` field,
@@ -57,6 +58,31 @@ entry, or an `answer_field` renamed away from `answer`, that names no column rai
   ([Effort levels](reasoning.md#effort-levels)).
 - `text_only_model` is rejected: the sync forwards names verbatim, and the text-only sibling's `model.layers.*` would
   miss a multimodal server's `model.language_model.layers.*`.
+
+### Image tasks
+
+`images_field` names the column holding each row's image (an HF `Image`, or a one-item list), which an image run shows
+on the episode's first user turn. Every other image column is still refused. The run needs a multimodal checkpoint
+that ships a processor, `freeze_vision_tower: true` and an environment declaring `TAKES_IMAGES`
+([Custom Environments](environments/custom.md#images)). Qwen3.5 serves and trains under
+`jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja` ([RL chat template](../../models/qwen3_5.md#rl-chat-template)).
+
+- The trainer resizes the image to its processor's patch grid within `min_pixels`/`max_pixels` and sends it as a PNG
+  data URI, so the engine and the trainer process the same bytes. Exactly one image per row; another count fails the
+  batch on every rank.
+- Each assistant turn trains on vLLM's own prompt ids, never a render. The trainer computes `pixel_values` and
+  `image_grid_thw` from the URI, and the prompt's image-token runs must equal the processor's grid in length and
+  order, or the batch fails on every rank (the server resized or expanded the image differently). A turn with no
+  captured ids drops its episode, and so does one that sampled an image placeholder.
+- The rows score through the full-logits head with the M-RoPE token types, one chunk of rows at a time, each chunk
+  handed only its own images. Run `per_device_train_batch_size: 1`: the image path does not take the chunked head,
+  and a 248k vocabulary costs about 2 GB of bf16 logits per 4,096-token row.
+- Refused, by the script before the model load and at trainer construction: `rollout_backend: sglang`,
+  `train_on_sampled_tokens: false`, a trained tower, `packed_microbatch_tokens`, `length_ordered_microbatches: true`
+  (unset, the deal stays off), `routing_replay` other than `none`, `isr_engine_reference`, and TP, ETP or CP.
+- `max_prompt_length` filters on the text alone: the image's tokens are not counted.
+- `tests/gpu/trainers/grpo/test_env_grpo_vlm_e2e.py` holds the trainer's log-probs of image rows to the engine's on the
+  same weights.
 
 ## Quickstart
 

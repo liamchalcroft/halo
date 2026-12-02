@@ -708,6 +708,8 @@ The conversation-rendering and vision fields of [SFTScriptArguments](#sftscripta
 | `prompt_field` | `str` | `"prompt"` | Field with the prompt or question. |
 | `answer_field` | `str \| None` | `"answer"` | Field with the expected answer, carried into the row as `answer` when the column exists. Whether an answer is needed is the environment's `requires_answer`; a value other than the default must name a real column or startup raises. |
 | `context_fields` | `list[str] \| None` | `None` | Additional fields passed as context to the environment. |
+| `images_field` | `str \| None` | `None` | Image run: the column holding each row's one image (HF `Image`, single or a one-item list), shown on the episode's first user turn. Needs an environment declaring `TAKES_IMAGES` and `freeze_vision_tower: true` ([Image tasks](../training-methods/async-grpo/README.md#image-tasks)). |
+| `freeze_vision_tower`, `min_pixels`, `max_pixels` | | | As the [SFT fields](#sftscriptarguments); an image run requires `freeze_vision_tower: true`. |
 
 There is no `system_prompt`: the environment builds the rollout conversation from its own system prompt plus the dataset's user turn, so a config setting the key raises; set it with `environment_kwargs: {system_prompt: ...}` ([Async GRPO](../training-methods/async-grpo/README.md)). The ReAct presets (`react_math`, `react_search`) hardcode theirs and refuse the kwarg.
 

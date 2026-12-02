@@ -6,7 +6,7 @@ Rollouts differ from the trainer's policy by the [numerics gap](#trainer-and-eng
 
 ## Training rows
 
-`train_on_sampled_tokens` trains on the ids the model sampled, which removes every re-tokenization mismatch (tool-call rendering, argument whitespace, reasoning re-render). Each assistant turn is its own row, the engine's rendered prompt ids followed by the turn's sampled ids, and shares the trajectory's advantage.
+`train_on_sampled_tokens` trains on the ids the model sampled, which removes every re-tokenization mismatch (tool-call rendering, argument whitespace, reasoning re-render). Each assistant turn is its own row, the engine's rendered prompt ids followed by the turn's sampled ids, and shares the trajectory's advantage. An image row has no fallback: a turn without the engine's ids drops its episode ([Image tasks](README.md#image-tasks)).
 
 vLLM returns the ids under `--return-tokens-as-token-ids` (SGLang needs no flag); the [importance-sampling correction](#importance-sampling-correction) also needs `--logprobs-mode processed_logprobs`.
 

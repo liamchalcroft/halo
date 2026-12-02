@@ -46,6 +46,15 @@ Rules that bite:
 - For I/O-bound steps, subclass `AsyncEnvironmentBase` and override `_reset_single_async` / `_step_single_async`; free per-episode resources in `_release_episode`, which `cleanup` calls after every episode, error and timeout paths included.
 - Extend `verify_backend` to probe your own backend, and call `super()`, so a bad URL fails the launch instead of every episode.
 
+## Images
+
+An environment takes an image run's task image by declaring `TAKES_IMAGES = True` and building its episode through
+`self._init_trajectory(...)`, which puts `context[TASK_IMAGES_KEY]` (`halo/environments/episodes/episode_keys.py`), the
+image as a PNG data URI, on the user turn the prompt becomes. `Message.to_dict` sends that turn as OpenAI content parts,
+the images ahead of the text. `reset` raises when an environment without the flag is handed images, or builds a first
+user turn that does not carry them. Keep that turn unchanged in `observation_view`: each training row's placeholders
+come from the engine's prompt ids ([Image tasks](../README.md#image-tasks)).
+
 ## Register it
 
 ```python
