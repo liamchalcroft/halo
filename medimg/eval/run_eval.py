@@ -1,19 +1,24 @@
 """Modal app for the brain localiser's eval: the model served by vLLM on one GPU under the GRPO rollout server's flags
-and chat template, one episode per image through Halo's training episode loop (the training config's rollout contract,
-temperature 0 by default) in a network-blocked Modal Sandbox, scored with medimg.eval.nova_scorer.
+and chat template, one episode per image and sampling seed through Halo's training episode loop (the training config's
+rollout contract under this run's sampler) in a network-blocked Modal Sandbox, scored with medimg.eval.nova_scorer.
 
-    modal run medimg/eval/run_eval.py --model Qwen/Qwen3.5-4B --split brain_val --limit 300 --run-id <id>
-    modal run medimg/eval/run_eval.py --model /runs/sft/<run>/merged --split nova --run-id <id>
+    modal run medimg/eval/run_eval.py --model /runs/sft/<run>/merged --split brain_val --limit 300 --run-id <id>
+    modal run medimg/eval/run_eval.py --model Qwen/Qwen3.5-4B --split nova --run-id <id>
+    modal run medimg/eval/run_eval.py --model <model> --split brain_val --limit 300 --temperature 0 --seeds 0 \
+        --run-id <id>-greedy
 
---limit applies to every split named (0: all). Per split, halo-runs:/eval/<run-id>/ gets <split>.predictions.jsonl (one
-record per image and attempt) and <split>.metrics.json; <splits>.config.json records the run and <splits>.vllm.log the
-server.
-brain_val is brain_v3b's held-out dev patients; NOVA is evaluation-only.
+The default sampler is the headline protocol, the Qwen3.5 card's thinking-mode setting for precise coding (temperature
+0.6, top_p 0.95, top_k 20, no presence or repetition penalty) over seeds 0, 1 and 2; each seed is sent with every
+request. --limit applies to every split named (0: all). Per split, halo-runs:/eval/<run-id>/ gets
+<split>.predictions.jsonl (one record per image and seed) and <split>.metrics.json (the mean over seeds with
+case-bootstrap intervals, and the sampling contract); <splits>.config.json records the run and <splits>.vllm.log the
+server. brain_val is brain_v3b's held-out dev patients; NOVA is evaluation-only.
 """
 
 import asyncio
 import json
 import logging
+import os
 import pathlib
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +31,10 @@ from medimg.warmstart import modal_sft
 logger = logging.getLogger("run_eval")
 
 TRAINING_CONFIG = "examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-regate.yaml"
+# The RL rollout server's context (medimg/rl/modal_grpo.py), so an episode overflows here exactly where it would there.
+MAX_MODEL_LEN = 12288
+# Off, and sent so the engine never fills them from the checkpoint's generation_config.json.
+PENALTIES_OFF = {"presence_penalty": 0.0, "frequency_penalty": 0.0}
 SERVER = "http://127.0.0.1:8000"
 SERVED_NAME = "student"
 SANDBOX_APP = "halo-eval-sandbox"
@@ -55,17 +64,11 @@ def _image_path(image: str) -> str:
     return f"/data/{image}"
 
 
-async def _collect(env, examples, client, rollout, attempts: int, concurrency: int) -> list[dict]:
+async def _collect(env, examples, client, rollout, concurrency: int) -> list[dict]:
     # The episode loop steps the environment on the loop's default executor: one thread per concurrent episode.
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(concurrency))
     return await collect_results(
-        env,
-        examples,
-        client,
-        rollout=rollout,
-        num_samples=attempts,
-        max_workers=concurrency,
-        collect_trajectories=True,
+        env, examples, client, rollout=rollout, max_workers=concurrency, collect_trajectories=True
     )
 
 
@@ -82,14 +85,14 @@ def evaluate(
     model: str,
     splits: list[str],
     limit: int,
-    attempts: int,
     run_id: str,
     max_turns: int,
-    temperature: float,
+    sampler: dict,
+    seeds: list[int],
     concurrency: int,
     training_config: str,
     max_model_len: int,
-    seed: int,
+    sample_seed: int,
 ) -> dict:
     logging.basicConfig(level=logging.INFO, format="[eval] %(asctime)s %(message)s", force=True)
     for name in ("httpx", "transformers"):
@@ -117,7 +120,19 @@ def evaluate(
             cpu=float(SANDBOX_CPU),
             memory_mb=SANDBOX_CPU * SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
         )
-        rollout = replace(contract.rollout_config(env), model_name=SERVED_NAME, temperature=temperature)
+        rollout = replace(
+            contract.rollout_config(env), model_name=SERVED_NAME, min_p=0.0, repetition_penalty=1.0, **sampler
+        )
+        sampling = {
+            **{key: getattr(rollout, key) for key in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty")},
+            **PENALTIES_OFF,
+            "max_tokens": rollout.max_tokens,
+            "max_thinking_tokens": rollout.max_thinking_tokens,
+            "max_episode_tokens": rollout.max_episode_tokens,
+            "max_turns": env.max_turns,
+            "max_model_len": max_model_len,
+            "seed_per_request": True,
+        }
         client = build_openai_client(base_url=f"{SERVER}/v1", api_key_override="EMPTY")
         (out / f"{stem}.config.json").write_text(
             json.dumps(
@@ -125,8 +140,9 @@ def evaluate(
                     "model": model,
                     "splits": splits,
                     "limit": limit,
-                    "attempts": attempts,
-                    "seed": seed,
+                    "seeds": seeds,
+                    "sample_seed": sample_seed,
+                    "sampling": sampling,
                     "concurrency": concurrency,
                     "training_config": training_config,
                     "max_turns": env.max_turns,
@@ -141,7 +157,7 @@ def evaluate(
         )
         for split in splits:
             build_rows = records.brain_val_rows if split == "brain_val" else records.nova_rows
-            rows = build_rows(_read_jsonl(MANIFESTS[split]), limit, seed)
+            rows = build_rows(_read_jsonl(MANIFESTS[split]), limit, sample_seed)
             examples = [
                 {
                     "prompt": row["prompt"],
@@ -155,16 +171,19 @@ def evaluate(
                 for row in rows
             ]
             started = time.monotonic()
-            logger.info("%s: %d images x %d attempts", split, len(rows), attempts)
-            results = asyncio.run(_collect(env, examples, client, rollout, attempts, concurrency))
-            split_records = [
-                records.episode_record(row, attempt, sample)
-                for row, result in zip(rows, results, strict=True)
-                for attempt, sample in enumerate(result["samples"])
-            ]
+            split_records = []
+            for seed in seeds:
+                logger.info("%s: %d images, seed %d", split, len(rows), seed)
+                # The eval runner lays this over every request body; it reads it when collect_results starts.
+                os.environ["HALO_EVAL_EXTRA_BODY"] = json.dumps({"seed": seed, **PENALTIES_OFF})
+                results = asyncio.run(_collect(env, examples, client, rollout, concurrency))
+                split_records += [
+                    records.episode_record(row, seed, result["samples"][0])
+                    for row, result in zip(rows, results, strict=True)
+                ]
             with (out / f"{split}.predictions.jsonl").open("w") as f:
                 f.writelines(json.dumps(record, default=float) + "\n" for record in split_records)
-            metrics = records.split_metrics(split_records, seed=seed)
+            metrics = records.split_metrics(split_records, sampling)
             metrics["wall_s"] = round(time.monotonic() - started)
             (out / f"{split}.metrics.json").write_text(json.dumps(metrics, indent=1) + "\n")
             modal_sft.runs.commit()
@@ -184,13 +203,15 @@ def main(
     run_id: str,
     split: str = "brain_val,nova",
     limit: int = 0,
-    attempts: int = 1,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    seeds: str = "0,1,2",
     max_turns: int = 8,
-    temperature: float = 0.0,
-    concurrency: int = 48,
+    concurrency: int = 64,
     training_config: str = TRAINING_CONFIG,
-    max_model_len: int = 16384,
-    seed: int = 0,
+    max_model_len: int = MAX_MODEL_LEN,
+    sample_seed: int = 0,
     gpu: str = "H100",
     timeout_min: int = 180,
 ):
@@ -199,20 +220,21 @@ def main(
     unknown = sorted(set(splits) - set(MANIFESTS))
     if unknown or not splits:
         raise SystemExit(f"--split takes a comma list of {sorted(MANIFESTS)}, got {split!r}")
-    if attempts < 1:
-        raise SystemExit("--attempts must be at least 1")
+    seed_list = [int(s) for s in seeds.split(",") if s.strip()]
+    if not seed_list or len(set(seed_list)) != len(seed_list):
+        raise SystemExit(f"--seeds takes a comma list of distinct integers, got {seeds!r}")
     fn = evaluate.with_options(gpu=gpu, timeout=timeout_min * 60)
     summary = fn.remote(
         model,
         splits,
         limit,
-        attempts,
         run_id,
         max_turns,
-        temperature,
+        {"temperature": temperature, "top_p": top_p, "top_k": top_k},
+        seed_list,
         concurrency,
         training_config,
         max_model_len,
-        seed,
+        sample_seed,
     )
     logger.info(json.dumps(summary, indent=1))

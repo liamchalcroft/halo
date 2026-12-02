@@ -64,7 +64,7 @@ def _without_image_bytes(message: dict[str, Any], image: str) -> dict[str, Any]:
     return {**message, "content": parts}
 
 
-def episode_record(row: dict[str, Any], attempt: int, sample: dict[str, Any]) -> dict[str, Any]:
+def episode_record(row: dict[str, Any], seed: int, sample: dict[str, Any]) -> dict[str, Any]:
     """One prediction record from an eval sample (``collect_results`` with ``collect_trajectories``): the parsed
     boxes ([x1, y1, x2, y2] pixels) of a completed episode's final answer, none for an episode that never answered or
     whose answer does not parse, and the episode's statistics. The image's data URI is replaced by its id."""
@@ -85,7 +85,7 @@ def episode_record(row: dict[str, Any], attempt: int, sample: dict[str, Any]) ->
     return {
         "image": row["image"],
         "case": row["case"],
-        "attempt": attempt,
+        "seed": seed,
         "gold": row["gold"],
         "lesion": bool(row["gold"]),
         "completed": completed,
@@ -140,23 +140,45 @@ def episode_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 
 def split_metrics(
-    records: Sequence[dict[str, Any]], resamples: int = 2000, confidence_level: float = 0.95, seed: int = 0
+    records: Sequence[dict[str, Any]],
+    sampling: dict[str, Any],
+    resamples: int = 2000,
+    confidence_level: float = 0.95,
+    bootstrap_seed: int = 0,
 ) -> dict[str, Any]:
-    """NOVA metrics of the first attempt at each image with case-clustered percentile intervals, and the episode
-    statistics of that attempt and of every attempt."""
-    first = [r for r in records if r["attempt"] == 0]
+    """NOVA metrics as the mean over sampling seeds, with case-clustered percentile intervals that resample each case
+    with its episodes from every seed, and the episode statistics pooled over seeds and per seed. ``sampling`` is the
+    run's sampling contract, recorded as given. Raises unless every seed played the same images."""
+    by_seed: dict[int, list[dict[str, Any]]] = {}
+    for record in records:
+        by_seed.setdefault(record["seed"], []).append(record)
+    seeds = sorted(by_seed)
+    images = {seed: sorted(r["image"] for r in by_seed[seed]) for seed in seeds}
+    if any(images[seed] != images[seeds[0]] for seed in seeds):
+        raise ValueError(f"seeds {seeds} played different images; every seed must play each image once")
+    first = by_seed[seeds[0]]
     gold = {r["image"]: r["gold"] for r in first}
-    predictions = {
-        r["image"]: [nova_scorer.Prediction(tuple(p["box"]), p["confidence"]) for p in r["predictions"]] for r in first
-    }
     cases = {r["image"]: r["case"] for r in first}
+    prediction_sets = [
+        {
+            r["image"]: [nova_scorer.Prediction(tuple(p["box"]), p["confidence"]) for p in r["predictions"]]
+            for r in by_seed[seed]
+        }
+        for seed in seeds
+    ]
     return {
         "images": len(first),
         "cases": len(set(cases.values())),
         "gold_boxes": sum(len(boxes) for boxes in gold.values()),
-        "metrics": nova_scorer.bootstrap(predictions, gold, cases, resamples, confidence_level, seed),
-        "bootstrap": {"resamples": resamples, "confidence_level": confidence_level, "seed": seed, "unit": "case"},
-        "episodes": episode_summary(first),
-        "episodes_all_attempts": episode_summary(records),
+        "sampling": {**sampling, "seeds": seeds},
+        "metrics": nova_scorer.bootstrap(prediction_sets, gold, cases, resamples, confidence_level, bootstrap_seed),
+        "bootstrap": {
+            "resamples": resamples,
+            "confidence_level": confidence_level,
+            "seed": bootstrap_seed,
+            "unit": "case, with its episodes from every sampling seed",
+        },
+        "episodes": episode_summary(records),
+        "episodes_per_seed": {str(seed): episode_summary(by_seed[seed]) for seed in seeds},
         "definitions": nova_scorer.DEFINITIONS,
     }

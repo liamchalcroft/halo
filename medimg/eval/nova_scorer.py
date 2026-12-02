@@ -4,6 +4,7 @@ difference of two. NOVA publishes no scorer; ``DEFINITIONS`` states the one used
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -28,7 +29,8 @@ ignored.
 
 Paired bootstrap: cases (patients) are resampled with replacement, each draw taking all of the case's images, and every
 metric is recomputed for both prediction sets on the same draw; the interval is the percentile interval of the
-difference (b - a). A single set's interval is the percentile interval of the metric over the same draws."""
+difference (b - a). Several sets of one model (sampling seeds) report the mean of each metric over the sets, its
+interval the percentile interval of that mean over the same draws, a drawn case carrying its images in every set."""
 
 IOU_THRESHOLDS = (0.30, *np.round(np.arange(0.50, 0.951, 0.05), 2).tolist())
 RECALL_POINTS = np.linspace(0.0, 1.0, 101)
@@ -152,26 +154,28 @@ def _case_resamples(
 
 
 def bootstrap(
-    predictions: Mapping[str, Sequence[Prediction]],
+    prediction_sets: Sequence[Mapping[str, Sequence[Prediction]]],
     gold: Mapping[str, Sequence[Sequence[float]]],
     case_of: Callable[[str], str] | Mapping[str, str],
     resamples: int = 2000,
     confidence_level: float = 0.95,
     seed: int = 0,
-) -> dict[str, dict[str, float]]:
-    """Per metric: ``value`` on all images and its percentile interval ``low``/``high`` over ``resamples`` case-level
-    resamples."""
-    matches = _match_all(predictions, gold)
-    point = score_matches(list(matches.values()))
+) -> dict[str, dict[str, Any]]:
+    """Per metric: ``value``, the mean over ``prediction_sets`` (one per sampling seed) of the metric on all images,
+    ``per_set`` values, and the percentile interval ``low``/``high`` of that mean over ``resamples`` case-level
+    resamples, each drawn case carrying its images in every set."""
+    matches = [_match_all(predictions, gold) for predictions in prediction_sets]
+    per_set = [score_matches(list(m.values())) for m in matches]
     draws = {metric: np.empty(resamples) for metric in METRICS}
     for r, drawn in enumerate(_case_resamples(gold, case_of, resamples, seed)):
-        result = score_matches([matches[image] for image in drawn])
+        results = [score_matches([m[image] for image in drawn]) for m in matches]
         for metric in METRICS:
-            draws[metric][r] = result[metric]
+            draws[metric][r] = np.mean([result[metric] for result in results])
     tail = (1 - confidence_level) / 2 * 100
     return {
         metric: {
-            "value": point[metric],
+            "value": float(np.mean([result[metric] for result in per_set])),
+            "per_set": [result[metric] for result in per_set],
             "low": float(np.percentile(draws[metric], tail)),
             "high": float(np.percentile(draws[metric], 100 - tail)),
         }

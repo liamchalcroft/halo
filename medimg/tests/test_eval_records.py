@@ -69,16 +69,46 @@ def test_episode_summary_rates():
     assert summary["mean_boxes_per_answer"] == pytest.approx(1 / 3)
 
 
-def test_split_metrics_score_the_first_attempt_only():
+SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+
+
+def test_split_metrics_average_the_seeds_and_record_the_sampling_contract():
     gold = [[10, 10, 10, 10]]
     hit = sample(answer([([10, 10, 20, 20], 0.9)]))
     miss = sample(answer([([300, 300, 320, 320], 0.9)]))
     recs = [records.episode_record(row("a", gold), 0, hit), records.episode_record(row("a", gold), 1, miss)]
-    result = records.split_metrics(recs, resamples=20)
+    result = records.split_metrics(recs, SAMPLING, resamples=20)
     assert result["images"] == 1 and result["gold_boxes"] == 1
-    assert result["metrics"]["map30"] == {"value": 1.0, "low": 1.0, "high": 1.0}
-    assert result["metrics"]["fp30"]["value"] == 0.0
-    assert result["episodes_all_attempts"]["episodes"] == 2
+    assert result["sampling"] == {**SAMPLING, "seeds": [0, 1]}
+    assert result["metrics"]["map30"]["per_set"] == [1.0, 0.0]
+    assert result["metrics"]["map30"]["value"] == 0.5
+    assert result["metrics"]["fp30"]["value"] == 0.5
+    assert result["episodes"]["episodes"] == 2
+    assert set(result["episodes_per_seed"]) == {"0", "1"}
+
+
+def test_split_metrics_pool_each_cases_episodes_across_seeds():
+    hit = sample(answer([([0, 0, 10, 10], 0.9)]))
+    empty = sample(answer([]))
+    gold = [[0, 0, 10, 10]]
+    recs = [
+        records.episode_record(row("a1", gold, case="a"), 0, hit),
+        records.episode_record(row("b1", gold, case="b"), 0, empty),
+        records.episode_record(row("a1", gold, case="a"), 1, empty),
+        records.episode_record(row("b1", gold, case="b"), 1, hit),
+    ]
+    acc50 = records.split_metrics(recs, SAMPLING, resamples=200)["metrics"]["acc50"]
+    assert acc50["value"] == acc50["low"] == acc50["high"] == 0.5
+
+
+def test_split_metrics_refuse_seeds_that_played_different_images():
+    gold = [[0, 0, 10, 10]]
+    recs = [
+        records.episode_record(row("a", gold), 0, sample(None)),
+        records.episode_record(row("b", gold), 1, sample(None)),
+    ]
+    with pytest.raises(ValueError, match="different images"):
+        records.split_metrics(recs, SAMPLING, resamples=5)
 
 
 MANIFEST = [
