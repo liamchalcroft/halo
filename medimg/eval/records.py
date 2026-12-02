@@ -1,6 +1,7 @@
 """The localiser eval's splits, its per-episode prediction records and their aggregation: the NOVA metrics with
 case-clustered intervals, and the episode statistics (answer and parse rates, turns, failed cells, empty answers)."""
 
+import json
 import random
 from collections.abc import Sequence
 from typing import Any
@@ -14,6 +15,8 @@ from medimg.eval import nova_scorer
 BRAIN_VAL_SPLIT = "dev"
 # The training rows name the slice's sequence; NOVA's sequence is only in its caption, which the eval never shows.
 NOVA_PROMPT = "A brain MRI slice. Find every focal lesion and give its bounding box."
+# Off, and sent so the engine never fills them from the checkpoint's generation_config.json.
+PENALTIES_OFF = {"presence_penalty": 0.0, "frequency_penalty": 0.0}
 
 
 def brain_prompt(sequence: str) -> str:
@@ -51,6 +54,27 @@ def nova_rows(manifest: Sequence[dict[str, Any]], limit: int, seed: int) -> list
         for row in manifest
     ]
     return _limited(rows, limit, seed)
+
+
+def seed_overlay(seed: int) -> str:
+    """The request-body overlay (``HALO_EVAL_EXTRA_BODY``) of one sampling seed's pass."""
+    return json.dumps({"seed": seed, **PENALTIES_OFF})
+
+
+def merge_seed_passes(
+    passes: Sequence[tuple[int, dict[str, Any], list[dict[str, Any]]]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The run's contract and all records, in seed order, from ``(seed, contract, records)`` per pass. Raises when the
+    passes disagree on anything but the seed, or a pass holds another seed's records."""
+    contracts = {json.dumps(contract, sort_keys=True) for _, contract, _ in passes}
+    if len(contracts) != 1:
+        raise ValueError(f"seed passes ran under {len(contracts)} different contracts; every seed must share one")
+    merged = []
+    for seed, _, pass_records in sorted(passes, key=lambda p: p[0]):
+        if any(record["seed"] != seed for record in pass_records):
+            raise ValueError(f"the pass of seed {seed} holds records of another seed")
+        merged += pass_records
+    return passes[0][1], merged
 
 
 def _without_image_bytes(message: dict[str, Any], image: str) -> dict[str, Any]:

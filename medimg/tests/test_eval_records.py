@@ -142,3 +142,33 @@ def test_nova_rows_cluster_by_case_and_never_show_the_caption():
         "prompt": records.NOVA_PROMPT,
         "gold": [[1, 2, 3, 4]],
     }
+
+
+def test_each_seed_pass_sends_its_own_seed_with_the_penalties_off():
+    overlays = [json.loads(records.seed_overlay(seed)) for seed in (0, 1, 2)]
+    assert [o["seed"] for o in overlays] == [0, 1, 2]
+    assert all(o["presence_penalty"] == o["frequency_penalty"] == 0.0 for o in overlays)
+
+
+def test_seed_passes_merge_in_seed_order_under_one_contract():
+    contract = {"sampling": SAMPLING, "rollout": {"max_tokens": 2048}}
+    rows = [row("a", [[0, 0, 10, 10]]), row("b", [])]
+
+    def played(seed: int) -> tuple[int, dict, list]:
+        return seed, dict(contract), [records.episode_record(r, seed, sample(None)) for r in rows]
+
+    merged_contract, merged = records.merge_seed_passes([played(2), played(0), played(1)])
+    assert merged_contract == contract
+    assert [(r["seed"], r["image"]) for r in merged] == [(s, i) for s in (0, 1, 2) for i in ("a", "b")]
+    assert records.split_metrics(merged, SAMPLING, resamples=5)["sampling"]["seeds"] == [0, 1, 2]
+
+
+def test_seed_passes_that_disagree_are_refused():
+    rows = [row("a", [])]
+    one = (0, {"sampling": SAMPLING}, [records.episode_record(rows[0], 0, sample(None))])
+    other = (1, {"sampling": {**SAMPLING, "top_k": 50}}, [records.episode_record(rows[0], 1, sample(None))])
+    with pytest.raises(ValueError, match="different contracts"):
+        records.merge_seed_passes([one, other])
+    mislabelled = (1, {"sampling": SAMPLING}, [records.episode_record(rows[0], 0, sample(None))])
+    with pytest.raises(ValueError, match="another seed"):
+        records.merge_seed_passes([one, mislabelled])
