@@ -600,6 +600,7 @@ def contradiction_record(
         ("I will propose [140, 80, 190, 130] around it.", answer([[140, 80, 190, 130]])),
         ("I'll output [152, 92, 178, 118]; let me crop_stats [140, 80, 190, 130] next.", answer([[1, 2, 3, 4]])),
         ("Keep regions with area 20 or more.", answer([[150, 90, 180, 120]])),
+        ("Tissue median is around 0.3-0.4, so a lesion mean ~0.05\u20130.10 would stand out.", answer([[1, 2, 3, 4]])),
     ],
 )
 def test_quotes_that_match_the_tool_output_are_not_contradictions(reasoning, final):
@@ -618,6 +619,7 @@ def test_quotes_that_match_the_tool_output_are_not_contradictions(reasoning, fin
             "mean",
         ),
         ("crop_stats returned box [150, 95, 180, 125].", answer([[150, 90, 180, 120]]), "box"),
+        ("Actually the crop mean 0.53 with median 0.45.", answer([[150, 90, 180, 120]]), "mean"),
     ],
 )
 def test_a_misquoted_tool_result_rejects_the_episode(reasoning, final, quantity):

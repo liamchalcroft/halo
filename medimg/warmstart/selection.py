@@ -18,13 +18,13 @@ _JSON_BLOCK = re.compile(r"```json.*?```", re.DOTALL)
 _VALUE = r"(?:np\.\w+\()?(-?\d+(?:\.\d+)?)"
 # A labelled number a cell printed: a dict entry (``'z_vs_head': 2.31``) or a ``label: value`` / ``label = value`` line.
 _PRINTED = re.compile(r"['\"]?([A-Za-z][\w \-]*?)['\"]?\s*[:=]\s*" + _VALUE)
-# A tool quantity quoted in prose: its name, a few linking words, then the number (not a percentage or the first of a
-# coordinate pair, as in "area at 114,213").
+# A tool quantity quoted in prose: its name, a few linking words, then the number. A percentage, the first of a
+# coordinate pair ("at 114,213") and the start of a range ("around 0.3-0.4", an estimate) are not quotes.
 _QUOTED = re.compile(
     r"(?i)\b(z[\s_-]?scores?|z_vs_head|z|mean[\s_]diff|mirror[\s_]mean|abs(?:olute)?[\s_]diff(?:erence)?"
     r"|mean(?:\s+(?:intensity|brightness|value|signal))?|average(?:\s+intensity)?|median|std|standard deviation"
     r"|correlation)\b[\s:=(]*(?:(?:of|is|was|were|at|around|about|approximately|roughly|only|just|~|≈|=)\s*)*"
-    r"(-?\d+(?:\.\d+)?)(?![\d.]*\s*(?:%|,\s*\d))"
+    r"(-?\d+(?:\.\d+)?)(?![\d.]*\s*(?:%|,\s*\d|[-\u2013]\s*\.?\d))"
 )
 _BOX = re.compile(r"\[\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\]")
 _CODE_BOX = re.compile(r"(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)")
