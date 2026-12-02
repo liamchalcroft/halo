@@ -32,7 +32,9 @@ def _run_with_the_model_load_failing(tmp_path, script: tuple[str, str], config_b
         f"model_name_or_path: {_MODEL_ID}\ndataset:\n- dummy/dataset\noutput_dir: {tmp_path / 'out'}\n"
         f"bf16: false\nuse_cpu: true\n{script_body}{config_body}"
     )
-    runtime = types.SimpleNamespace(parallelism_config=types.SimpleNamespace(), model_source=_MODEL_ID)
+    # A single-process run: the image-run refusal reads these axes before the dataset.
+    parallelism = types.SimpleNamespace(tp_size=1, expert_tp_size=1, cp_size=1)
+    runtime = types.SimpleNamespace(parallelism_config=parallelism, model_source=_MODEL_ID)
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(module, "init_training_script", return_value=runtime))
         stack.enter_context(mock.patch.object(module, "load_script_datasets", return_value=(rows, False)))
