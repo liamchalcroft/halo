@@ -26,7 +26,7 @@ from halo.configs.grpo import (
     ScoreCenteringArguments,
 )
 from halo.configs.rollout_arguments import RolloutBudgetArguments, RolloutSamplingArguments
-from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArguments
+from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, CommonScriptArguments, VisionTrainingArguments
 from halo.env import DEFAULT_NCCL_TIMEOUT_MINUTES, WATCHDOG_WARN_FRACTION, nccl_timeout
 from halo.environments.rollout_config import (
     ENABLE_THINKING,
@@ -836,7 +836,7 @@ class EnvironmentConfig(ValidatedConfig):
 
 
 @dataclass
-class EnvironmentalGRPOScriptArguments(PromptDatasetArguments, CommonScriptArguments):
+class EnvironmentalGRPOScriptArguments(VisionTrainingArguments, PromptDatasetArguments, CommonScriptArguments):
     """Dataset args; async infra is in AsyncRolloutConfig, env selection in EnvironmentConfig (parsed separately)."""
 
     PROJECT_NAME: ClassVar[str] = "environmental-grpo"
@@ -850,4 +850,11 @@ class EnvironmentalGRPOScriptArguments(PromptDatasetArguments, CommonScriptArgum
     )
     context_fields: list[str] | None = field(
         default=None, metadata={"help": "Further dataset columns passed to the environment as context."}
+    )
+    images_field: str | None = field(
+        default=None,
+        metadata={
+            "help": "Image run: dataset column holding each row's one image (HF Image feature, single or a one-item "
+            "list), shown on the episode's first user turn. Needs an environment declaring TAKES_IMAGES."
+        },
     )

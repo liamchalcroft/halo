@@ -55,7 +55,7 @@ from halo.data.render_columns import (
     render_column_checks_across_ranks,
 )
 from halo.data.vlm_detection import reject_image_columns
-from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
+from halo.entrypoints.data_setup import apply_vision_options, load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
     apply_tokenizer_window,
     grpo_row_attn_implementation,
@@ -72,7 +72,7 @@ from halo.entrypoints.script import (
     verify_backend_on_rank0,
     with_distributed_teardown,
 )
-from halo.environments.episodes.episode_keys import ANSWER_KEY
+from halo.environments.episodes.episode_keys import ANSWER_KEY, TASK_IMAGES_KEY
 from halo.environments.episodes.reasoning_effort import (
     bind_episode_effort,
     drawable_levels,
@@ -103,6 +103,7 @@ from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
+    reject_unsupported_image_settings,
     reject_unsupported_score_centering,
     reject_whole_trajectory_render_of_rewritten_view,
 )
@@ -307,6 +308,8 @@ def reject_missing_carried_columns(args: EnvironmentalGRPOScriptArguments, ds, *
         for column in args.context_fields or []:
             if column:
                 reject_missing_render_column(ds, str(args.dataset), "context_fields", column)
+        if args.images_field:
+            reject_missing_render_column(ds, str(args.dataset), "images_field", args.images_field)
 
 
 def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
@@ -315,6 +318,8 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
         result = {}
         if args.answer_field and args.answer_field in row:
             result[ANSWER_KEY] = row[args.answer_field]
+        if args.images_field:
+            result[TASK_IMAGES_KEY] = row[args.images_field]
         for field in args.context_fields or []:
             if field in row:
                 result[field] = row[field]
@@ -335,7 +340,7 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
         return {"prompt": messages, **carried_columns(row)}
 
     original_columns = list(ds["train"].column_names)
-    keep_columns = {"prompt", ANSWER_KEY} | set(args.context_fields or [])
+    keep_columns = {"prompt", ANSWER_KEY, TASK_IMAGES_KEY} | set(args.context_fields or [])
     columns_to_remove = [col for col in original_columns if col not in keep_columns]
 
     processed_ds = coordinated_map_and_filter(
@@ -349,6 +354,7 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
             "max_prompt_length": args.max_prompt_length,
             "answer_field": args.answer_field,
             "context_fields": args.context_fields,
+            "images_field": args.images_field,
         },
     )
 
@@ -403,6 +409,10 @@ def main():
         row_sources=(async_config,),
     )
     parallelism_config = context.parallelism_config
+    if args.images_field:
+        reject_unsupported_image_settings(
+            probe_env, async_config, parallelism_config, tower_frozen=args.freeze_vision_tower
+        )
 
     # The family's verdict, before the datasets, the load and the server preflights it would pay for first.
     checkpoint_config, _ = probe_checkpoint(
@@ -424,9 +434,11 @@ def main():
         conversation_field=args.prompt_field,
         conversation_knob="prompt_field",
     )
-    # process_dataset prunes to prompt/answer/context_fields, so an image column would vanish and train on text alone.
-    with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
-        reject_image_columns(ds, "Environmental GRPO")
+    # process_dataset prunes to prompt/answer/context_fields and images_field, so any other image column would vanish
+    # and train on text alone.
+    if args.images_field is None:
+        with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
+            reject_image_columns(ds, "Environmental GRPO")
     reject_missing_carried_columns(args, ds, sharded=dataset_presharded)
 
     # Trajectories are collated into padded batches.
@@ -448,6 +460,14 @@ def main():
     tokenizer = apply_tokenizer_window(args, model, tokenizer, resolve_model_context_window(model, tokenizer))
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
+    # The processor the export carries, and an image run's: the trainer's processing_class stays the tokenizer.
+    export_processor = load_export_processor(model_config, args, tokenizer)
+    if args.images_field and export_processor is None:
+        raise ValueError(
+            f"images_field={args.images_field!r} needs a multimodal checkpoint that ships a processor, and "
+            f"{model_config.model_name_or_path!r} loads none."
+        )
+    apply_vision_options(args, model, model_config, export_processor, is_vlm=args.images_field is not None)
     log_model_info(model, tokenizer)
 
     processed_ds = process_dataset(args, tokenizer, ds)
@@ -543,7 +563,6 @@ def main():
         # A trajectory accumulates every turn, so MFU would be reported against a length batches routinely exceed.
         max_seq_len=full_trajectory_tokens,
     )
-    export_processor = load_export_processor(model_config, args, tokenizer)
     trainer = DistributedAsyncEnvironmentalGRPOTrainer(
         model=model,
         args=grpo_config,
@@ -556,6 +575,7 @@ def main():
         async_config=async_config,
         environment_config=env_config,
         save_completions=args.save_completions,
+        vision_processor=export_processor if args.images_field else None,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     trainer.export_processing_class = export_processor

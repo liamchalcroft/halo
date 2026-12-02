@@ -556,6 +556,7 @@ def test_the_vision_arguments_contract_is_not_vacuous():
     parsing = [script.name for script in _TRAINING_SCRIPTS if _parses_vision_arguments(ast.parse(script.read_text()))]
     assert {
         "sft.py",
+        "environmental.py",
         "dpo.py",
         "kto.py",
         "smpo.py",
