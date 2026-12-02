@@ -418,3 +418,11 @@ exec(compile(code, tools.CELL_NAME, "exec"), namespace)
 def test_cell_source_cannot_name_a_numpy_core_submodule():
     assert find_forbidden_construct("import numpy._core._methods") is not None
     assert find_forbidden_construct("from numpy._core import _methods") is not None
+
+
+def test_guard_hands_out_only_the_named_lazy_submodule():
+    methods = tools._guarded_import("numpy._core._methods", {}, {}, ("__doc__",), 0)
+    assert methods.__name__ == "numpy._core._methods"
+    for name in ("numpy._core.multiarray", "numpy._core", "numpy.lib", "numpy.ctypeslib", "os"):
+        with pytest.raises(ImportError, match="imports are limited to numpy"):
+            tools._guarded_import(name, {}, {}, ("__doc__",), 0)

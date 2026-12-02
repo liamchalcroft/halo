@@ -9,6 +9,7 @@ This file is copied verbatim into the sandbox as ``radlib.py``, so it imports on
 import ast
 import base64
 import builtins
+import importlib
 import json
 import secrets
 import sys
@@ -28,6 +29,23 @@ CELL_NAME = "<cell>"
 NO_OUTPUT = "(no output)"
 ALLOWED_IMPORTS = frozenset({"numpy"})
 IMPORT_REFUSAL = "imports are limited to numpy, which is already `np` (no numpy.random, no files, no submodules)"
+# The modules numpy's C extension imports lazily (ndarray.min, ndarray.__str__, dtype and error paths). It imports them
+# through the calling frame's __import__, which inside a cell is the guard.
+NUMPY_LAZY_MODULES = frozenset(
+    {
+        "numpy._core._dtype",
+        "numpy._core._dtype_ctypes",
+        "numpy._core._exceptions",
+        "numpy._core._internal",
+        "numpy._core._methods",
+        "numpy._core.arrayprint",
+        "numpy._core.numeric",
+        "numpy._core.printoptions",
+        "numpy._globals",
+        "numpy.dtypes",
+        "numpy.exceptions",
+    }
+)
 # Builtins that reach files, the interpreter's own state or attributes by string, and the ways to end the process
 # early (an exit skips the statements after it, which the static credit would otherwise count).
 FORBIDDEN_NAMES = frozenset(
@@ -790,10 +808,9 @@ def numpy_allowlist() -> _Namespace:
 
 
 def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-    # numpy's C methods (ndarray.min, ndarray.__str__) import their helpers lazily through the calling frame's
-    # __import__, which is this one; the static guard keeps cell source from naming a numpy submodule itself.
-    if not level and name.startswith("numpy._core."):
-        return builtins.__import__(name, globals, locals, fromlist, level)
+    # Cell source cannot reach this branch: the static guard refuses importing a submodule and naming __import__.
+    if not level and name in NUMPY_LAZY_MODULES:
+        return importlib.import_module(name)
     if level or not is_import_allowed(name, tuple(fromlist or ())):
         raise ImportError(IMPORT_REFUSAL)
     return numpy_allowlist()

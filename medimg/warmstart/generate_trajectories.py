@@ -422,6 +422,7 @@ def main(
                 "medimg/tests/test_warmstart.py",
                 "medimg/tests/test_warmstart_isolation.py",
                 "medimg/tests/test_environment.py",
+                "medimg/tests/test_tools.py",
             ]
         )
         raise SystemExit(code)
