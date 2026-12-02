@@ -39,6 +39,7 @@ TEMPLATES = {
     "qwen3/qwen3-reasoning-effort.jinja": (QWEN3_8B, {}, {}),
     "qwen3/qwen3-instruct-2507-reasoning-effort.jinja": (QWEN3_30B_A3B, {}, {}),
     "qwen3/qwen3.5-reasoning-effort.jinja": (QWEN3_5_9B, THINKING, THINKING),
+    "qwen3/qwen3.5-reasoning-effort-vision.jinja": (QWEN3_5_9B, THINKING, THINKING),
     "qwen3/qwen3.6-reasoning-effort.jinja": (QWEN3_6_MOE_35B, {}, {"preserve_thinking": True}),
     "qwen3/qwen3.8-reasoning-effort.jinja": (QWEN3_8_27B, {"reasoning_effort": "low"}, {"reasoning_effort": "low"}),
     "glm/glm4.7-reasoning-effort.jinja": (GLM4_FLASH, {}, {}),
@@ -55,7 +56,11 @@ TEMPLATES = {
 }
 # The files that read preserve_thinking beside a thinking switch with no hub variable of that name: under thinking off
 # it changes nothing there, since the closed block is what each turn was sampled after.
-PRESERVING_WITH_SWITCH = ("qwen3/qwen3.5-reasoning-effort.jinja", "qwen3/qwen3.6-reasoning-effort.jinja")
+PRESERVING_WITH_SWITCH = (
+    "qwen3/qwen3.5-reasoning-effort.jinja",
+    "qwen3/qwen3.5-reasoning-effort-vision.jinja",
+    "qwen3/qwen3.6-reasoning-effort.jinja",
+)
 # Qwen3.8's hub reads preserve_thinking itself, and the file renders it as the hub does under thinking off.
 QWEN3_8_FILE = "qwen3/qwen3.8-reasoning-effort.jinja"
 PROBLEM = "PROBLEM-TEXT"
