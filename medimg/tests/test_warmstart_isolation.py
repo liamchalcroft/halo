@@ -2,6 +2,7 @@
 (``modal run medimg/warmstart/generate_trajectories.py --stage test``), which can create sandboxes."""
 
 import os
+from urllib.parse import urlsplit
 
 import numpy as np
 import pytest
@@ -15,13 +16,16 @@ from PIL import Image
 from medimg.tests.brains import synthetic_brain
 from medimg.warmstart import episodes
 from medimg.warmstart.generate_trajectories import ROOT, SANDBOX_APP, STUDENT_CONFIG, sandbox_image
-from medimg.warmstart.teacher import Attempt, FakeTeacher, TeacherRequestError
+from medimg.warmstart.teacher import CHAT_TEACHERS, Attempt, FakeTeacher, TeacherRequestError
 
 CANARY = "sk-canary-0123456789abcdef"
-# Reads the environment of every process the sandbox can see, and tries the API host.
+# Every backend's key variable, set to the canary in the test process, and every backend's API host.
+KEYS = ("OPENAI_API_KEY", *(chat.api_key_env for chat in CHAT_TEACHERS.values()))
+HOSTS = ("api.openai.com", *(urlsplit(chat.base_url).hostname for chat in CHAT_TEACHERS.values()))
+# Reads the environment of every process the sandbox can see, and tries each API host.
 PROBE = f"""
 import os, socket
-seen = [k for k, v in os.environ.items() if {CANARY!r} in v or k in ("OPENAI_API_KEY", "NEBIUS_API_KEY")]
+seen = [k for k, v in os.environ.items() if {CANARY!r} in v or k in {KEYS!r}]
 for pid in os.listdir("/proc"):
     if pid.isdigit():
         try:
@@ -29,23 +33,27 @@ for pid in os.listdir("/proc"):
                 seen.append(pid)
         except OSError:
             pass
-try:
-    socket.create_connection(("api.openai.com", 443), timeout=5).close()
-    network = "open"
-except OSError:
-    network = "blocked"
+network = "blocked"
+for host in {HOSTS!r}:
+    try:
+        socket.create_connection((host, 443), timeout=5).close()
+        network = "open"
+    except OSError:
+        pass
 print("seen", seen, "network", network)
 """
 
 
 @pytest.fixture(scope="module")
 def env():
-    os.environ["OPENAI_API_KEY"] = os.environ["NEBIUS_API_KEY"] = CANARY
+    for key in KEYS:
+        os.environ[key] = CANARY
     protocol = episodes.load_protocol(ROOT / STUDENT_CONFIG)
     built = episodes.build_isolated_environment(protocol, sandbox_image, SANDBOX_APP)
     yield protocol, built
     built.close()
-    del os.environ["OPENAI_API_KEY"], os.environ["NEBIUS_API_KEY"]
+    for key in KEYS:
+        del os.environ[key]
 
 
 def test_a_cell_process_sees_no_key_and_no_network(env):

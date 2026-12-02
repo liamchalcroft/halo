@@ -1,7 +1,7 @@
 """The teacher that plays the student's episodes behind a hard spend cap: an OpenAI vision model (Responses API, reasoning
-summaries), an open-weight thinking model on Nebius Token Factory (Chat Completions, its raw reasoning), or a scripted fake
-for dry runs. A teacher reads only the conversation the environment shows the student, never the row's gold boxes, and
-the API key never leaves the client (errors are redacted before they are logged or stored)."""
+summaries), an open-weight thinking model on Nebius Token Factory or OpenRouter (Chat Completions, its raw reasoning),
+or a scripted fake for dry runs. A teacher reads only the conversation the environment shows the student, never the row's
+gold boxes, and the API key never leaves the client (errors are redacted before they are logged or stored)."""
 
 import json
 import logging
@@ -43,17 +43,18 @@ PRICES = {
     "gpt-5.4": Price(2.50, 0.25, 15.00),
 }
 MODEL_PREFERENCE = tuple(PRICES)
-TOKEN_FACTORY_URL = "https://api.tokenfactory.nebius.com/v1/"
 
 
 @dataclass(frozen=True)
 class OpenWeightModel:
-    """A Token Factory model: its price, the thinking-mode sampling its model card recommends (keys the Chat
-    Completions API does not name go in ``extra_body``) and the chat-template switches that turn its reasoning on."""
+    """An open-weight model behind Chat Completions: its price, the thinking-mode sampling its model card recommends
+    (keys the Chat Completions API does not name go in ``extra_body``), the chat-template switches that turn its
+    reasoning on, and the providers a router may serve it from (empty: the backend serves it itself)."""
 
     price: Price
     sampling: dict[str, float]
     template_kwargs: dict[str, Any] = field(default_factory=dict)
+    providers: tuple[str, ...] = ()
 
 
 # Prices: the Token Factory catalogue, read 2026-12-02 (cached input billed as uncached, so the cap stays an upper
@@ -71,10 +72,24 @@ TOKEN_FACTORY_MODELS = {
     ),
     "nvidia/Nemotron-3.5-Super-VL": OpenWeightModel(Price(0.30, 0.30, 0.90), {"temperature": 0.6, "top_p": 0.95}),
 }
+# Prices: the cost cap's upper bound per model on OpenRouter, above what the pinned provider bills; a turn is charged
+# the cost its response reports. Sampling: each model's Hugging Face card, thinking mode for general tasks, less the
+# card's neutral min_p 0 and repetition_penalty 1, which the pinned provider does not take under require_parameters.
+# The provider is Alibaba (Qwen's own Model Studio): of the endpoints OpenRouter listed on 2026-12-02, none lists bf16
+# (the 397B's others are fp8 or unlabelled), and Alibaba is the 122B's only one.
+OPENROUTER_MODELS = {
+    "qwen/qwen3.5-397b-a17b": OpenWeightModel(
+        Price(0.50, 0.50, 3.60),
+        {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+        providers=("alibaba",),
+    ),
+    "qwen/qwen3.5-122b-a10b": OpenWeightModel(
+        Price(0.26, 0.26, 2.08),
+        {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
+        providers=("alibaba",),
+    ),
+}
 CHAT_SAMPLING_PARAMS = frozenset({"temperature", "top_p", "presence_penalty", "frequency_penalty"})
-# Where an open-weight model's raw reasoning comes back: a message field (the name differs by model) or think tags
-# left in the content.
-REASONING_FIELDS = ("reasoning_content", "reasoning")
 _THINK_BLOCK = re.compile(r"^\s*(?:<think>)?(.*?)</think>\s*", re.DOTALL)
 # A sampling parameter some reasoning models refuse: once a model refuses it, no later request to that model sends it,
 # and its attempts differ only by the model's own sampling.
@@ -489,34 +504,42 @@ class OpenAITeacher(ApiTeacherBase):
         return request_summary(params)
 
 
-def chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def chat_messages(messages: list[dict[str, Any]], carry_key: str) -> list[dict[str, Any]]:
     """The observation as Chat Completions messages: images stay data-URL ``image_url`` parts, and an assistant turn's
-    reasoning goes under ``reasoning_content``, the key every Token Factory model's template renders back."""
+    reasoning goes back under ``carry_key``."""
     out = []
     for message in messages:
         sent = {key: value for key, value in message.items() if key not in ("thinking", "reasoning_content")}
         reasoning = message.get("reasoning_content") or message.get("thinking")
         if message["role"] == "assistant" and reasoning:
-            sent["reasoning_content"] = reasoning
+            sent[carry_key] = reasoning
         out.append(sent)
     return out
 
 
-def split_reasoning(message: Any) -> tuple[str, str, str]:
-    """(reasoning, visible text, where the reasoning was found) of a Chat Completions message: its
-    ``reasoning_content`` or ``reasoning`` field, else a think block leading its content, else none."""
-    fields = {**(getattr(message, "model_extra", None) or {}), **message.model_dump()}
+def _detail_text(details: list[dict[str, Any]]) -> str:
+    """The raw reasoning in OpenRouter ``reasoning_details``: its ``reasoning.text`` blocks in order (a summary or an
+    encrypted block is not raw reasoning)."""
+    return "".join(block.get("text") or "" for block in details if block.get("type") == "reasoning.text")
+
+
+def split_reasoning(message: Any, fields: Sequence[str]) -> tuple[str, str, str]:
+    """(reasoning, visible text, where the reasoning was found) of a Chat Completions message: the first of its
+    ``fields`` that holds any (``reasoning_details`` read as its raw text blocks), else a think block leading its
+    content, else none."""
+    found = {**(getattr(message, "model_extra", None) or {}), **message.model_dump()}
     content = message.content or ""
-    for name in REASONING_FIELDS:
-        if fields.get(name):
-            return fields[name], content, name
+    for name in fields:
+        value = _detail_text(found.get(name) or []) if name == "reasoning_details" else found.get(name)
+        if value:
+            return value, content, name
     block = _THINK_BLOCK.match(content)
     if block:
         return block.group(1).strip(), content[block.end() :], "think_tags"
     return "", content, "none"
 
 
-def chat_request_summary(params: dict[str, Any]) -> dict[str, Any]:
+def chat_request_summary(params: dict[str, Any], carry_key: str) -> dict[str, Any]:
     """What a Chat Completions request sent, without text or image bytes: every scalar parameter, the extra body, the
     tool names, the message roles, how many assistant turns carried reasoning back, and each image's size."""
     images = [
@@ -530,7 +553,7 @@ def chat_request_summary(params: dict[str, Any]) -> dict[str, Any]:
         **{key: value for key, value in params.items() if key not in ("messages", "tools")},
         "tools": [tool["function"]["name"] for tool in params["tools"]],
         "messages": [message["role"] for message in params["messages"]],
-        "reasoning_carried": sum(bool(message.get("reasoning_content")) for message in params["messages"]),
+        "reasoning_carried": sum(bool(message.get(carry_key)) for message in params["messages"]),
         "images": images,
     }
 
@@ -549,14 +572,25 @@ def _chat_usage(raw: Any, reasoning: str) -> dict[str, int]:
     }
 
 
-class TokenFactoryTeacher(ApiTeacherBase):
-    """An open-weight thinking model on Nebius Token Factory through Chat Completions: the slice as a base64 data URL,
-    function tools, the model card's sampling, and the model's own raw reasoning captured verbatim and sent back on
-    later turns. ``reasoning_effort`` ``None`` sends none, leaving the model's default."""
+def _chat_cost(raw: Any, usage: dict[str, int], price: Price) -> float:
+    """The cost the response reports (OpenRouter's ``usage.cost``), else the usage at ``price``."""
+    reported = (getattr(raw, "model_extra", None) or {}).get("cost")
+    return float(reported) if reported is not None else usage_cost(usage, price)
 
-    backend = "tokenfactory"
+
+class ChatCompletionsTeacher(ApiTeacherBase):
+    """An open-weight thinking model through Chat Completions: the slice as a base64 data URL, function tools, the
+    model card's sampling, and the model's own raw reasoning captured verbatim and sent back on later turns. A backend
+    names its endpoint, its key's environment variable, its priced models, where its responses put the reasoning and
+    the assistant-message key that carries it back, and adds its own request fields in ``_backend_params``."""
+
     reasoning_kind = "raw"
     carries_reasoning = True
+    base_url: str
+    api_key_env: str
+    models: dict[str, OpenWeightModel]
+    reasoning_fields: tuple[str, ...]
+    carry_key: str
 
     def __init__(
         self,
@@ -566,23 +600,23 @@ class TokenFactoryTeacher(ApiTeacherBase):
         max_output_tokens: int,
         reasoning_effort: str | None,
     ):
-        spec = TOKEN_FACTORY_MODELS[model]
+        spec = self.models[model]
         super().__init__(client, model, spec.price, spend_cap, max_output_tokens)
         self.spec = spec
         self.sampling = spec.sampling
         self.reasoning_effort = reasoning_effort
 
     def respond(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], attempt: Attempt) -> TeacherTurn:
-        sent = chat_messages(messages)
+        sent = chat_messages(messages, self.carry_key)
         reserve = self._reserve(_estimate_chat_prompt_tokens(sent))
         cost = 0.0
         started = time.monotonic()
         try:
             response, params = self._create(lambda: self._params(sent, tools))
             choice = response.choices[0]
-            reasoning, text, source = split_reasoning(choice.message)
+            reasoning, text, source = split_reasoning(choice.message, self.reasoning_fields)
             usage = _chat_usage(response.usage, reasoning)
-            cost = usage_cost(usage, self.price)
+            cost = _chat_cost(response.usage, usage, self.price)
         finally:
             self.spend_cap.settle(reserve, cost)
         calls = [
@@ -594,20 +628,23 @@ class TokenFactoryTeacher(ApiTeacherBase):
             for call in choice.message.tool_calls or []
         ]
         finish = choice.finish_reason
+        details = (getattr(choice.message, "model_extra", None) or {}).get("reasoning_details") or []
         described = {
             "id": response.id,
             "model": response.model,
+            "provider": (getattr(response, "model_extra", None) or {}).get("provider"),
             "finish_reason": finish,
             "refusal": getattr(choice.message, "refusal", None),
             "content_chars": len(text),
             "reasoning_chars": len(reasoning),
             "reasoning_source": source,
+            "reasoning_detail_types": sorted({block.get("type") for block in details}),
             "tool_calls": len(calls),
             "seconds": round(time.monotonic() - started, 2),
         }
         if not (text.strip() or calls):
             logger.warning("teacher turn carries no content or call: %s, usage %s", described, usage)
-        return TeacherTurn(text, calls, finish, usage, cost, reasoning, chat_request_summary(params), described)
+        return TeacherTurn(text, calls, finish, usage, cost, reasoning, self._summary(params), described)
 
     def _params(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
         extra = {key: value for key, value in self.sampling.items() if key not in CHAT_SAMPLING_PARAMS}
@@ -621,17 +658,60 @@ class TokenFactoryTeacher(ApiTeacherBase):
             "max_tokens": self.max_output_tokens,
             **{key: value for key, value in self.sampling.items() if key in CHAT_SAMPLING_PARAMS},
         }
+        extra |= self._backend_params()
         if extra:
             params["extra_body"] = extra
-        if self.reasoning_effort is not None:
-            params["reasoning_effort"] = self.reasoning_effort
         return params
+
+    @abstractmethod
+    def _backend_params(self) -> dict[str, Any]:
+        """The backend's own request-body fields, sent beside the shared ones."""
 
     def _send(self, params: dict[str, Any]) -> Any:
         return self.client.chat.completions.create(**params)
 
     def _summary(self, params: dict[str, Any]) -> dict[str, Any]:
-        return chat_request_summary(params)
+        return chat_request_summary(params, self.carry_key)
+
+
+class TokenFactoryTeacher(ChatCompletionsTeacher):
+    """Nebius Token Factory. Reasoning comes back in ``reasoning_content`` (``reasoning`` on DeepSeek) and goes back as
+    ``reasoning_content``, the key every Token Factory model's template renders. ``reasoning_effort`` ``None`` sends
+    none, leaving the model's default."""
+
+    backend = "tokenfactory"
+    base_url = "https://api.tokenfactory.nebius.com/v1/"
+    api_key_env = "NEBIUS_API_KEY"
+    models = TOKEN_FACTORY_MODELS
+    reasoning_fields = ("reasoning_content", "reasoning")
+    carry_key = "reasoning_content"
+
+    def _backend_params(self) -> dict[str, Any]:
+        return {} if self.reasoning_effort is None else {"reasoning_effort": self.reasoning_effort}
+
+
+class OpenRouterTeacher(ChatCompletionsTeacher):
+    """OpenRouter, pinned to the model's listed providers with no fallback, only to an endpoint that takes every
+    parameter sent and does not collect the data. Reasoning is asked for with the ``reasoning`` object (``effort`` when
+    ``reasoning_effort`` is set, else on at the model's default), read from ``reasoning`` or else the text of
+    ``reasoning_details``, and sent back as ``reasoning``; each turn records the provider that served it."""
+
+    backend = "openrouter"
+    base_url = "https://openrouter.ai/api/v1"
+    api_key_env = "OPENROUTER_API_KEY"
+    models = OPENROUTER_MODELS
+    reasoning_fields = ("reasoning", "reasoning_details")
+    carry_key = "reasoning"
+
+    def _backend_params(self) -> dict[str, Any]:
+        reasoning = {"effort": self.reasoning_effort} if self.reasoning_effort is not None else {"enabled": True}
+        provider = {"require_parameters": True, "data_collection": "deny"}
+        if self.spec.providers:
+            provider |= {"only": list(self.spec.providers), "allow_fallbacks": False}
+        return {"reasoning": reasoning, "provider": provider}
+
+
+CHAT_TEACHERS = {teacher.backend: teacher for teacher in (TokenFactoryTeacher, OpenRouterTeacher)}
 
 
 _REGION_BOX = re.compile(r"'box': \[(\d+), (\d+), (\d+), (\d+)\]")

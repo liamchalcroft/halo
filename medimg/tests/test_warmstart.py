@@ -12,6 +12,7 @@ from medimg.warmstart.teacher import (
     BudgetExhausted,
     FakeTeacher,
     OpenAITeacher,
+    OpenRouterTeacher,
     Price,
     SpendCap,
     TeacherRequestError,
@@ -744,3 +745,187 @@ def test_tokenfactory_models_resolve_only_when_priced():
     assert teacher.resolve_model(["zai-org/GLM-5.3-Flash"], "zai-org/GLM-5.3-Flash", priced) == "zai-org/GLM-5.3-Flash"
     with pytest.raises(ValueError, match="no price entry"):
         teacher.resolve_model(["other/model"], "other/model", priced)
+
+
+def test_tokenfactory_sends_a_set_reasoning_effort_in_the_body():
+    chat = FakeChat(chat_response({"content": "done"}, "stop"))
+    TokenFactoryTeacher(
+        SimpleNamespace(chat=chat),
+        "zai-org/GLM-5.3-Flash",
+        SpendCap(1.0),
+        max_output_tokens=10,
+        reasoning_effort="low",
+    ).respond([{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0))
+    assert chat.requests[0]["extra_body"] == {"reasoning_effort": "low"}
+
+
+def openrouter_reply(message: dict, usage: dict, provider: str = "Alibaba") -> dict:
+    """A Chat Completions body as OpenRouter returns it: the serving provider at the top, reasoning on the message."""
+    return {
+        "id": "gen-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "qwen/qwen3.5-122b-a10b",
+        "provider": provider,
+        "choices": [
+            {"index": 0, "finish_reason": "tool_calls", "native_finish_reason": "tool_calls", "message": message}
+        ],
+        "usage": {"total_tokens": usage["prompt_tokens"] + usage["completion_tokens"], **usage},
+    }
+
+
+def openrouter_teacher(*replies: dict, model: str = "qwen/qwen3.5-122b-a10b", effort: str | None = None):
+    """An OpenRouter teacher on the real OpenAI client, whose HTTP layer records each request and answers with
+    ``replies`` in order."""
+    sent, queue = [], list(replies)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(
+            {"url": str(request.url), "auth": request.headers["authorization"], "body": json.loads(request.content)}
+        )
+        return httpx.Response(200, json=queue.pop(0))
+
+    client = openai.OpenAI(
+        base_url=OpenRouterTeacher.base_url,
+        api_key="sk-or-test-0123456789",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    return OpenRouterTeacher(client, model, SpendCap(10.0), max_output_tokens=4096, reasoning_effort=effort), sent
+
+
+PYTHON_CALL = {"id": "c1", "type": "function", "function": {"name": "python", "arguments": '{"code": "print(1)"}'}}
+USAGE = {
+    "prompt_tokens": 1000,
+    "completion_tokens": 300,
+    "prompt_tokens_details": {"cached_tokens": 0},
+    "completion_tokens_details": {"reasoning_tokens": 240},
+}
+
+
+def test_openrouter_request_pins_the_provider_and_asks_for_reasoning_at_the_card_sampling():
+    reply = openrouter_reply(
+        {"role": "assistant", "content": "", "reasoning": "R.", "tool_calls": [PYTHON_CALL]}, USAGE
+    )
+    tools = [{"type": "function", "function": {"name": "python", "parameters": {}}}]
+    teacher_, sent = openrouter_teacher(reply)
+    turn = teacher_.respond([IMAGE_MESSAGE], tools, Attempt(0, seed=1, temperature=1.0))
+    assert sent[0]["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert sent[0]["auth"] == "Bearer sk-or-test-0123456789"
+    assert sent[0]["body"] == {
+        "model": "qwen/qwen3.5-122b-a10b",
+        "messages": [IMAGE_MESSAGE],
+        "tools": tools,
+        "tool_choice": "auto",
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "presence_penalty": 1.5,
+        "top_k": 20,
+        "reasoning": {"enabled": True},
+        "provider": {
+            "require_parameters": True,
+            "data_collection": "deny",
+            "only": ["alibaba"],
+            "allow_fallbacks": False,
+        },
+    }
+    assert turn.request["extra_body"]["provider"]["only"] == ["alibaba"] and turn.request["images"] == [{"bytes": 300}]
+    larger, sent = openrouter_teacher(reply, model="qwen/qwen3.5-397b-a17b", effort="low")
+    larger.respond([IMAGE_MESSAGE], tools, Attempt(0, 1, 1.0))
+    assert sent[0]["body"]["reasoning"] == {"effort": "low"}
+    assert (sent[0]["body"]["temperature"], sent[0]["body"]["presence_penalty"]) == (0.6, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("message", "reasoning", "source", "detail_types"),
+    [
+        (
+            {
+                "reasoning": "Raw thought.",
+                "reasoning_details": [
+                    {"type": "reasoning.text", "text": "Raw thought.", "format": "unknown", "index": 0}
+                ],
+            },
+            "Raw thought.",
+            "reasoning",
+            ["reasoning.text"],
+        ),
+        (
+            {
+                "reasoning_details": [
+                    {"type": "reasoning.summary", "summary": "Summary.", "index": 0},
+                    {"type": "reasoning.text", "text": "First, ", "index": 1},
+                    {"type": "reasoning.text", "text": "then.", "index": 2},
+                ]
+            },
+            "First, then.",
+            "reasoning_details",
+            ["reasoning.summary", "reasoning.text"],
+        ),
+        (
+            {"reasoning_details": [{"type": "reasoning.encrypted", "data": "opaque", "index": 0}]},
+            "",
+            "none",
+            ["reasoning.encrypted"],
+        ),
+    ],
+)
+def test_openrouter_reads_raw_reasoning_and_records_the_serving_provider(message, reasoning, source, detail_types):
+    reply = openrouter_reply({"role": "assistant", "content": "Answer.", **message}, USAGE, provider="Alibaba")
+    teacher_, _ = openrouter_teacher(reply)
+    turn = teacher_.respond([{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0))
+    assert (turn.reasoning, turn.text, turn.response["reasoning_source"]) == (reasoning, "Answer.", source)
+    assert turn.response["reasoning_detail_types"] == detail_types and turn.response["provider"] == "Alibaba"
+
+
+def test_openrouter_charges_the_reported_cost_else_the_model_price():
+    reported = openrouter_reply({"role": "assistant", "content": "a"}, USAGE | {"cost": 0.000884})
+    teacher_, _ = openrouter_teacher(reported)
+    turn = teacher_.respond([{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0))
+    assert turn.cost_usd == pytest.approx(0.000884) and teacher_.spend_cap.spent_usd == pytest.approx(0.000884)
+    assert turn.visible_tokens == 60
+    teacher_, _ = openrouter_teacher(openrouter_reply({"role": "assistant", "content": "a"}, USAGE))
+    turn = teacher_.respond([{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0))
+    assert turn.cost_usd == pytest.approx((1000 * 0.26 + 300 * 2.08) / 1e6)
+    teacher_, _ = openrouter_teacher(
+        openrouter_reply({"role": "assistant", "content": "a"}, USAGE), model="qwen/qwen3.5-397b-a17b"
+    )
+    turn = teacher_.respond([{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0))
+    assert turn.cost_usd == pytest.approx((1000 * 0.50 + 300 * 3.60) / 1e6)
+
+
+def test_openrouter_sends_earlier_reasoning_back_as_the_reasoning_field():
+    history = [
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": "", "reasoning_content": "Earlier thought.", "tool_calls": [PYTHON_CALL]},
+        {"role": "tool", "content": "o", "tool_call_id": "c1", "name": "python"},
+    ]
+    teacher_, sent = openrouter_teacher(openrouter_reply({"role": "assistant", "content": "done"}, USAGE))
+    turn = teacher_.respond(history, [], Attempt(0, 1, 1.0))
+    carried = sent[0]["body"]["messages"][1]
+    assert carried["reasoning"] == "Earlier thought." and "reasoning_content" not in carried
+    assert turn.request["reasoning_carried"] == 1
+
+
+def test_openrouter_refusal_raises_without_the_key():
+    def refuse(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"message": "No endpoints found matching your data policy"}})
+
+    client = openai.OpenAI(
+        base_url=OpenRouterTeacher.base_url,
+        api_key="sk-or-test-0123456789",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(refuse)),
+    )
+    teacher_ = OpenRouterTeacher(client, "qwen/qwen3.5-122b-a10b", SpendCap(1.0), 4096, None)
+    with pytest.raises(TeacherRequestError, match="No endpoints found") as raised:
+        teacher_.respond([{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0))
+    assert "sk-or-test" not in json.dumps(raised.value.details) and teacher_.spend_cap.spent_usd == 0.0
+
+
+def test_every_chat_backend_resolves_only_its_priced_models():
+    assert set(teacher.CHAT_TEACHERS) == {"tokenfactory", "openrouter"}
+    for chat in teacher.CHAT_TEACHERS.values():
+        model = next(iter(chat.models))
+        assert teacher.resolve_model([model, "other/model"], None, tuple(chat.models)) == model

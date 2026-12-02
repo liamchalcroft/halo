@@ -9,6 +9,8 @@ then deterministic selection and the SFT-VLM export, all under halo-runs:/warmst
     modal run medimg/warmstart/generate_trajectories.py --run-id <merged> --stage select --from-runs <run>,<top-up>
     modal run medimg/warmstart/generate_trajectories.py --run-id <id> --stage generate --backend tokenfactory \
         --model zai-org/GLM-5.3-Flash --images 40 --attempts 1 --budget-usd 2 --reasoning-effort ''
+    modal run medimg/warmstart/generate_trajectories.py --run-id <id> --stage generate --backend openrouter \
+        --model qwen/qwen3.5-122b-a10b --images 40 --attempts 1 --budget-usd 1 --reasoning-effort ''
     modal run medimg/warmstart/generate_trajectories.py --run-id <id> --stage select --think raw
     modal run medimg/warmstart/generate_trajectories.py --stage test
 """
@@ -39,7 +41,7 @@ MANIFEST = Path("/data/brain_v3b/manifest.jsonl")
 SLICES = "/data/brain_v3b/slices/"
 OUT = Path("/runs/warmstart")
 # The secret holding each backend's API key; only the generate function that calls the API mounts it.
-SECRETS = {"openai": "openai-halo", "tokenfactory": "nebius-tokenfactory"}
+SECRETS = {"openai": "openai-halo", "tokenfactory": "nebius-tokenfactory", "openrouter": "openrouter"}
 SANDBOX_APP = "halo-warmstart-sandbox"
 TEMPERATURES = (1.0, 0.7, 1.0, 0.7)
 COMMIT_EVERY = 8
@@ -67,13 +69,11 @@ with image.imports():
 
     from medimg.warmstart import episodes, export, sampling, selection
     from medimg.warmstart.teacher import (
-        TOKEN_FACTORY_MODELS,
-        TOKEN_FACTORY_URL,
+        CHAT_TEACHERS,
         Attempt,
         FakeTeacher,
         OpenAITeacher,
         SpendCap,
-        TokenFactoryTeacher,
         redact,
         resolve_model,
     )
@@ -132,12 +132,13 @@ def _failure_summary(record: dict) -> dict:
 def _build_teacher(backend: str, dry_run: bool, model: str, budget_usd: float, max_output_tokens: int, effort: str):
     if dry_run:
         return FakeTeacher()
-    if backend == "tokenfactory":
+    if backend in CHAT_TEACHERS:
+        chat = CHAT_TEACHERS[backend]
         client = openai.OpenAI(
-            base_url=TOKEN_FACTORY_URL, api_key=os.environ["NEBIUS_API_KEY"], max_retries=0, timeout=600.0
+            base_url=chat.base_url, api_key=os.environ[chat.api_key_env], max_retries=0, timeout=600.0
         )
-        chosen = resolve_model([m.id for m in client.models.list()], model or None, tuple(TOKEN_FACTORY_MODELS))
-        teacher = TokenFactoryTeacher(client, chosen, SpendCap(budget_usd), max_output_tokens, effort or None)
+        chosen = resolve_model([m.id for m in client.models.list()], model or None, tuple(chat.models))
+        teacher = chat(client, chosen, SpendCap(budget_usd), max_output_tokens, effort or None)
     else:
         client = openai.OpenAI(max_retries=0, timeout=600.0)
         chosen = resolve_model([m.id for m in client.models.list()], model or None)
@@ -411,7 +412,8 @@ def main(
         raise SystemExit(f"--backend must be one of {tuple(SECRETS)}")
     if think not in ("summary", "raw", "empty"):
         raise SystemExit(
-            "--think must be summary (OpenAI reasoning summaries), raw (Token Factory raw reasoning) or empty"
+            "--think must be summary (OpenAI reasoning summaries), raw (Token Factory or OpenRouter raw reasoning) "
+            "or empty"
         )
     if not 0 <= lesion_free_fraction < 1:
         raise SystemExit("--lesion-free-fraction must be in [0, 1)")
