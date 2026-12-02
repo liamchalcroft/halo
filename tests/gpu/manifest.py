@@ -272,6 +272,14 @@ _PUSH_EXACT_DENSE_ROWS = (
         for backend in ("vllm", "sglang")
         for layout, axes in (("", ()), (" --tp-size 2", ("tp",)))
     ),
+    # Qwen3.5-2B, the dense composite an image run trains with its tower frozen: the push re-sends the tower unchanged.
+    *(
+        Row(
+            f"--family qwen3_5 --backend {backend}",
+            markers=("gpu", "full", "2gpu", "vlm", "qwen3", f"{backend}_server"),
+        )
+        for backend in ("vllm", "sglang")
+    ),
     # Ministral 3 3B, the dense ``ministral3`` tower under ``mistral3``; the reach rows push each forwarded name in turn.
     *(
         Row(
@@ -1594,6 +1602,11 @@ MANIFEST: dict[str, TestSpec] = {
     # SERVER_TIER model; the script docstring has the server launch.
     "trainers/grpo/test_step3p7_vllm_weight_sync_e2e.py": TestSpec(
         nproc=1, markers=("gpu", "full", "1gpu", "ep", "moe", "step3p7", "vllm_server"), timeout=1200
+    ),
+    # Serves Qwen3.5-2B under the vision effort template, not either SERVER_TIER model; the script docstring has the
+    # server launch.
+    "trainers/grpo/test_env_grpo_vlm_e2e.py": TestSpec(
+        nproc=1, markers=("gpu", "full", "1gpu", "vlm", "qwen3", "vllm_server"), timeout=1200
     ),
     "trainers/grpo/test_weight_push_exact.py": TestSpec(
         nproc=2,
