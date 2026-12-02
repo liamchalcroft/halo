@@ -1,0 +1,76 @@
+# Environmental GRPO re-gate: the warm-started Qwen3.5-4B (LoRA r32 SFT on localiser trajectories, merged) on
+# brain_localiser, 20 steps of arm B (outcome + evidence) at full weight on one trainer GPU and one vLLM GPU.
+# Changes from the 2B gate: warm start, max_turns 8, no std normalisation of advantages, LR 1e-6.
+# Launch on Modal (H100:2; the launcher serves the model with the flags below):
+#   modal run medimg/rl/modal_grpo.py --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-regate.yaml \
+#       --run-name regate-qwen3.5-4b-brain-localiser-20st --steps 20 --timeout-min 70
+# Serve with the same chat template and no reasoning_effort (the SFT rows carried none):
+#   --reasoning-parser qwen3 --chat-template jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja
+#   --limit-mm-per-prompt '{"image":1,"video":0}' --enable-auto-tool-choice --tool-call-parser qwen3_xml
+
+# --- Model ---
+model_name_or_path: /runs/sft/brainloc-sft-ws-merged-1-qwen3.5-4b/merged
+attn_implementation: flash_attention_2
+chat_template: jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja
+force_chat_template: true
+freeze_vision_tower: true
+
+# --- Environment ---
+environment_type: brain_localiser
+max_turns: 8
+environment_kwargs:
+  gold_field: boxes
+  outcome_weight: 0.98
+  evidence_weight: 0.02
+  sandbox_backend: modal  # gVisor sandbox, network blocked, no secrets; bubblewrap does not run under Modal
+  sandbox_options:
+    cpu: 1.0  # one cell at a time per environment actor; numpy on one 480 x 480 slice
+    memory_mb: 2048
+rewards:
+  - source: environment
+
+# --- Rollouts ---
+rollout_server_url: "http://127.0.0.1:8000"
+rollout_connection_timeout: 600.0
+rollout_actor_budget: 16
+rollout_temperature: 1.0
+rollout_max_tokens: 2048
+rollout_max_thinking_tokens: 1024
+rollout_max_episode_tokens: 8192
+enable_prefetch: false
+train_on_sampled_tokens: true
+
+# --- Dataset ---
+dataset:
+- /runs/datasets/brain_v3b_localiser_train.jsonl
+test_size: 0.01
+images_field: image
+context_fields: [boxes]
+
+# --- GRPO (2 prompts x 8 generations per step) ---
+num_generations: 8
+beta: 0.0
+scale_rewards: none
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 1.0e-06
+lr_scheduler_type: constant
+warmup_steps: 0
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-qwen3.5-4b-brain-localiser-regate
+eval_strategy: "no"
+save_strategy: "no"
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+report_to: none
+log_completions: true
+save_completions: true
+num_completions_to_print: 2
+
+use_peft: false
