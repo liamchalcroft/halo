@@ -52,6 +52,9 @@ FORBIDDEN_NAMES = frozenset(
         "KeyboardInterrupt",
         "GeneratorExit",
         "BaseException",
+        "type",
+        "object",
+        "super",
     }
 )
 # Attributes refused on any object: frame and traceback links (the way to the runner's state), the string formatters
@@ -76,6 +79,32 @@ FORBIDDEN_ATTRIBUTES = frozenset(
         "dump",
         "dumps",
         "ctypes",
+        "lib",
+        "load",
+        "save",
+        "savez",
+        "savez_compressed",
+        "savetxt",
+        "loadtxt",
+        "genfromtxt",
+        "fromfile",
+        "memmap",
+        "DataSource",
+        "os",
+        "sys",
+        "io",
+        "random",
+        "testing",
+        "f2py",
+        "ctypeslib",
+        "modules",
+        "system",
+        "popen",
+        "subprocess",
+        "builtins",
+        "import_module",
+        "exit",
+        "abort",
     }
 )
 # The whole of numpy a cell sees (``np``, and ``import numpy``): pure array, math and statistics functions, constants
@@ -572,6 +601,8 @@ def find_forbidden_construct(code: str) -> str | None:
             "cannot be assigned, deleted or redefined"
         )
     for node in ast.walk(tree):
+        if isinstance(node, ast.Match):
+            return "match statements are not available in this tool"
         if isinstance(node, ast.Name) and (node.id in FORBIDDEN_NAMES or node.id.startswith("__")):
             return f"the name {node.id!r} is not available in this tool"
         if isinstance(node, ast.Attribute) and (node.attr.startswith("_") or node.attr in FORBIDDEN_ATTRIBUTES):

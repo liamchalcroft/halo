@@ -151,6 +151,18 @@ def test_guard_admits_ordinary_analysis(code):
         "import numpy.lib",
         "from numpy import fromfile",
         "from numpy import random",
+        "match np:\n    case object(__class__=c):\n        print(c)",
+        "match img:\n    case object(base=b):\n        print(b)",
+        "print(type(np))",
+        "print(object.__subclasses__())",
+        "super()",
+        "np.load('x')",
+        "np.lib",
+        "x = np.random",
+        "np.testing",
+        "np.memmap",
+        "np.fromfile('x')",
+        "img.base.os",
     ],
 )
 def test_guard_refuses_escapes(code):
@@ -191,11 +203,11 @@ def test_guard_refuses_rebinding_img_or_a_helper(code):
         ("import numpy\nnumpy.memmap('slice.b64')", "np.memmap"),
     ],
 )
-def test_numpy_outside_the_allowlist_is_missing_at_run_time(workdir, code, missing):
-    assert find_forbidden_construct(code) is None
-    outcome = run_cell(workdir, code)
-    assert not outcome.ok
-    assert f"AttributeError: {missing} is not available in this tool" in outcome.observation
+def test_numpy_outside_the_allowlist_is_missing_at_run_time(code, missing):
+    namespace = {"np": tools.numpy_allowlist(), "img": np.zeros((4, 4))}
+    namespace["__builtins__"] = {"__import__": tools._guarded_import}
+    with pytest.raises(AttributeError, match=f"{missing} is not available in this tool"):
+        exec(code, namespace)
 
 
 def test_numpy_allowlist_exposes_no_modules_and_cannot_be_patched(workdir):
