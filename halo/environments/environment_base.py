@@ -17,6 +17,7 @@ from halo.environments.episodes.episode_keys import (
     SANDBOX_FAULT_AGENT,
     SANDBOX_FAULT_INFRA,
     SANDBOX_FAULT_KEY,
+    TASK_IMAGES_KEY,
 )
 from halo.environments.episodes.episode_scoring import REWARD_PENDING_KEY, EpisodeGrade, EpisodeScoringMixin
 from halo.environments.episodes.messages import EnvStep, Message, StepOutcome, Trajectory, engine_view
@@ -57,6 +58,10 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
     # Whether :meth:`observation_view` rewrites earlier messages, so a turn's prompt is no prefix of the next one's and
     # only per-turn training rows render what the engine saw.
     rewrites_history_in_view: bool = False
+
+    # Whether the episode keeps the task's images on its first user turn as the engine reads them, so an image run may
+    # train on it. Set only where the conversation is built through :meth:`_init_trajectory` and its view keeps that turn.
+    TAKES_IMAGES: bool = False
 
     def __init__(
         self,
@@ -250,14 +255,18 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         system_prompt: str | None = None,
         extra_info: dict[str, Any] | None = None,
     ) -> Trajectory:
+        """The task's images (``context[TASK_IMAGES_KEY]``) go on the user turn a string ``prompt`` becomes."""
         traj = Trajectory()
         context = context or {}
+        images = tuple(context.get(TASK_IMAGES_KEY, ()))
 
         if system_prompt:
             traj.add_message(Message.system(system_prompt))
 
         if isinstance(prompt, str):
-            traj.add_message(Message.user(prompt))
+            traj.add_message(Message.user(prompt, images))
+        elif images:
+            raise ValueError("task images go on the user turn of a string prompt, and this prompt is a message list")
         elif isinstance(prompt, list):
             for msg in prompt:
                 traj.add_message(Message.from_dict(msg))
@@ -268,7 +277,20 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
         return traj
 
     def _register_episode(self, episode_id: int, trajectory: Trajectory, context: dict[str, Any] | None) -> EnvStep:
-        """Shared by the sync and async reset paths."""
+        """Shared by the sync and async reset paths. Raises on task images this environment does not take, or drops."""
+        images = tuple((context or {}).get(TASK_IMAGES_KEY, ()))
+        if images:
+            if not self.TAKES_IMAGES:
+                raise ValueError(
+                    f"{type(self).__name__} was handed task images but declares TAKES_IMAGES = False, so nothing "
+                    "verifies its conversation keeps them. Train image rows with an environment that declares it."
+                )
+            first_user = next((m for m in trajectory.messages if m.role == "user"), None)
+            if first_user is None or first_user.images != images:
+                raise ValueError(
+                    f"{type(self).__name__} built an episode whose first user turn does not carry the task images: "
+                    "build the trajectory through _init_trajectory, which puts them there."
+                )
         self._bind_effort_profile(trajectory, context)
         trajectory.info["episode_id"] = episode_id
         self._trajectories[episode_id] = trajectory

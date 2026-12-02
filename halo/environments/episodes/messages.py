@@ -81,11 +81,17 @@ class Message:
     # What the environment alone knows of a call, by call id: a scorer's view shows it beside the call.
     call_notes: dict[str, str] | None = None
     empty: bool = False
+    # Image data URIs a user turn shows ahead of its text: the engine reads these bytes, and the trainer's processor too.
+    images: tuple[str, ...] = ()
 
     def to_dict(self, include_thinking: bool = False) -> dict[str, Any]:
         """``include_thinking`` is opt-in: the training render and a carrying env's engine request; the default keeps
-        assistant CoT out."""
-        d = {"role": self.role, "content": self.content}
+        assistant CoT out. A turn holding images sends OpenAI content parts, its images ahead of its text."""
+        content = self.content
+        if self.images:
+            content = [{"type": "image_url", "image_url": {"url": image}} for image in self.images]
+            content.append({"type": "text", "text": self.content})
+        d = {"role": self.role, "content": content}
         if self.name:
             d["name"] = self.name
         if self.tool_calls:
@@ -120,8 +126,8 @@ class Message:
         )
 
     @classmethod
-    def user(cls, content: str) -> "Message":
-        return cls(role="user", content=content)
+    def user(cls, content: str, images: tuple[str, ...] = ()) -> "Message":
+        return cls(role="user", content=content, images=images)
 
     @classmethod
     def assistant(cls, content: str, **fields) -> "Message":
