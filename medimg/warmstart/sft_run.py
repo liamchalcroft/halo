@@ -14,11 +14,11 @@ from collections.abc import Callable
 
 from medimg import vllm_server
 from medimg.rl.colocated import WANDB_PROJECT
+from medimg.warmstart.run_options import SFT_CONFIG
 
 logger = logging.getLogger(__name__)
 
 HALO = pathlib.Path(__file__).resolve().parents[2]
-CONFIG = "medimg/warmstart/sft_qwen3.5-4b-lora.yaml"
 EXPORTS = pathlib.Path("/runs/warmstart")
 SFT_RUNS = pathlib.Path("/runs/sft")
 SMOKE_OVERRIDES = (
@@ -176,7 +176,7 @@ def run_sft(
     subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader"], check=True)
     dataset = export_path(dataset_id)
 
-    cfg = yaml.safe_load((HALO / CONFIG).read_text())
+    cfg = yaml.safe_load((HALO / SFT_CONFIG).read_text())
     cfg["dataset"] = [str(dataset)]
     cfg["output_dir"] = str(out / "output")
     cfg["report_to"] = "wandb" if wandb else "none"

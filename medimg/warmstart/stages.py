@@ -15,10 +15,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 import openai
+import yaml
+from transformers import AutoTokenizer
 
 from medimg.env.environment import build_modal_image
 from medimg.warmstart import episodes, export, sampling, selection
-from medimg.warmstart.run_options import STUDENT_CONFIG
+from medimg.warmstart.run_options import SFT_CONFIG, STUDENT_CONFIG
 from medimg.warmstart.teacher import (
     CHAT_TEACHERS,
     Attempt,
@@ -275,7 +277,9 @@ def select(
     together (each stratum's sampled count summed over the runs' plans), and lesion-free rows capped at
     ``lesion_free_fraction`` of the export. Writes sft.jsonl, sft_meta.jsonl (line-aligned), rejections.jsonl and
     stats.json under ``output_id``. ``think`` (one of ``export.THINK_MODES``) fills each assistant turn's think block with
-    the teacher's reasoning (a summary or raw, which every record's teacher must have written) or leaves it empty."""
+    the teacher's reasoning (a summary or raw, which every record's teacher must have written) or leaves it empty; the
+    output budgets are charged each turn of that export as the SFT base model's tokenizer counts it under the student's
+    chat template."""
     out = OUT / output_id
     out.mkdir(parents=True, exist_ok=True)
     protocol = episodes.load_protocol(REPO / STUDENT_CONFIG)
@@ -285,8 +289,10 @@ def select(
         max_episode_tokens=protocol.max_episode_tokens,
         min_outcome=min_outcome,
         negative_min_outcome=negative_min_outcome,
-        count_think=think != "empty",
     )
+    student = yaml.safe_load((REPO / SFT_CONFIG).read_text())["model_name_or_path"]
+    tokenizer = AutoTokenizer.from_pretrained(student)
+    tokenizer.chat_template = (REPO / protocol.chat_template).read_text()
     plans = {run: _read_plan(run) for run in run_ids}
     sampled = Counter()
     for plan in plans.values():
@@ -299,7 +305,8 @@ def select(
             f"--think {think} writes {export.THINK_CONTENT[think]!r}, but these runs' teachers wrote {sorted(kinds)}; "
             "select each kind on its own or pass --think empty"
         )
-    reasons = [selection.rejection_reasons(record, criteria) for record in records]
+    found = [selection.rejections(record, criteria, tokenizer, think) for record in records]
+    reasons = [list(why) for why in found]
     accepted = [record for record, why in zip(records, reasons, strict=True) if not why]
     quota_kept = selection.apply_quotas(accepted, sampled, per_image_cap, stratum_cap_factor)
     kept = selection.cap_lesion_free(quota_kept, lesion_free_fraction)
@@ -313,10 +320,10 @@ def select(
                 "image": r["image"],
                 "attempt": r["attempt"],
                 "stratum": r["stratum"],
-                "reasons": why,
-                "tool_contradictions": selection.tool_contradictions(r) if "tool_contradiction" in why else [],
+                "reasons": list(why),
+                "details": {reason: detail for reason, detail in why.items() if detail is not None},
             }
-            for r, why in zip(records, reasons, strict=True)
+            for r, why in zip(records, found, strict=True)
             if why
         ],
     )
@@ -327,6 +334,7 @@ def select(
             for run, plan in plans.items()
         },
         "criteria": asdict(criteria),
+        "lengths_measured_with": {"tokenizer": student, "chat_template": protocol.chat_template},
         "think_content": export.THINK_CONTENT[think],
         "per_image_cap": per_image_cap,
         "stratum_cap_factor": stratum_cap_factor,

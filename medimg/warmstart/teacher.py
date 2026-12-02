@@ -17,9 +17,10 @@ from typing import Any, Protocol
 
 import openai
 
-from medimg.warmstart.selection import CHARS_PER_TOKEN
-
 logger = logging.getLogger(__name__)
+
+# Characters a reasoning token, to split a completion whose usage counts no reasoning tokens.
+CHARS_PER_TOKEN = 4
 
 
 @dataclass(frozen=True)

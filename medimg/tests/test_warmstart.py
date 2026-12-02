@@ -1,10 +1,13 @@
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import openai
 import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from medimg.warmstart import export, sampling, selection, teacher
 from medimg.warmstart.teacher import (
@@ -29,6 +32,27 @@ def fresh_parameter_memory():
 
 
 CRITERIA = selection.Criteria(max_turn_tokens=2048, max_think_tokens=1024, max_episode_tokens=6144)
+TEMPLATE = Path(__file__).resolve().parents[2] / "jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja"
+
+
+def word_tokenizer() -> PreTrainedTokenizerFast:
+    """A tokenizer with one token per whitespace-separated word, carrying the student's chat template."""
+    backend = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.chat_template = TEMPLATE.read_text()
+    return tokenizer
+
+
+WORDS = word_tokenizer()
+
+
+def rejections(episode: dict, criteria: selection.Criteria = CRITERIA, think: str = "raw") -> dict:
+    return selection.rejections(episode, criteria, WORDS, think)
+
+
+def reasons(episode: dict, criteria: selection.Criteria = CRITERIA) -> list[str]:
+    return list(rejections(episode, criteria))
 
 
 def manifest_row(index: int, dataset: str, box_count: int, size_bin: str | None, stripped: bool, patient: str):
@@ -86,6 +110,29 @@ def test_numbers_must_come_from_a_source_at_the_quoted_precision():
     assert selection.unsupported_numbers(text, sources) == []
     assert selection.unsupported_numbers("A T2 slice; z-score 3.9 there.", sources) == ["3.9"]
     assert selection.unsupported_numbers("mean 0.63", sources) == ["0.63"]
+    assert selection.unsupported_numbers("mean -0.62", sources) == ["-0.62"]
+    assert selection.unsupported_numbers("a core of ~5000 px", ["{'area': 3186}"]) == ["5000"]
+
+
+# Each final text is a teacher episode's (ws-tf-qwen-2), trimmed, beside the tool output that supports it.
+@pytest.mark.parametrize(
+    ("text", "printed"),
+    [
+        ("normal (mean 0.50, z \u22120.47), confirming true asymmetry", "{'mean': 0.5008, 'z_vs_head': -0.4667}"),
+        ("Hemispheric symmetry is excellent (mean diffs \u2248 0.001).", "{'mean_diff': -0.0007}"),
+        ("Findings:\n1. **Left focus**: bright.\n2. **Posterior right focus**: smaller.", "{'mean': 0.5}"),
+        ("Core box ~[154, 222, 190, 250]; the line dips to 0.13.", "{'box': [154, 223, 188, 248], 'mean': 0.1303}"),
+        ("centered around (x\u2248110\u2013175, y\u2248200\u2013270) and at ~x 288, y 311", "{'mean': 0.9}"),
+        ("Peripheral dark areas (e.g., [80,338\u2026]) and box 150,307,171,330 are CSF.", "{'mean': 0.9}"),
+        ("The upper-right quadrant has 7,676 bright pixels.", "{'count': 7676}"),
+        ("high mirror correlation (0.87\u20130.90)", "{'correlation': 0.8754}, {'correlation': 0.8981}"),
+        ("a single connected core (area \u22483200 px, mean \u22480.72)", "{'area': 3186, 'mean': 0.7237}"),
+        ("central means nearly identical (0.401 vs 0.399)", "{'mean': 0.4011, 'mirror_mean': 0.3996}"),
+        ("remaining tiny foci (\u2264120 px) are vessels, about 7\u00d7 its area, ~12\u00d710 px", "{'mean': 0.9}"),
+    ],
+)
+def test_locations_estimates_and_rounded_quotes_are_supported(text, printed):
+    assert selection.unsupported_numbers(text, [printed]) == []
 
 
 def answer(boxes: list[list[int]]) -> str:
@@ -103,7 +150,7 @@ def record(
     attempt: int = 0,
     stratum: str = "s/l/single/skull",
     arguments: str | None = None,
-    summary: int = 24,
+    reasoning: str = "Check the bright region.",
 ) -> dict:
     final = answer([[10, 10, 50, 50]]) if final is None else final
     call = {"id": "c0", "type": "function", "function": {"name": "python"}}
@@ -123,8 +170,8 @@ def record(
                 "role": "assistant",
                 "content": "",
                 "tool_calls": [call],
-                "thinking": "Check the bright region.",
-                "reasoning_content": "Check the bright region.",
+                "thinking": reasoning,
+                "reasoning_content": reasoning,
             },
             {"role": "tool", "content": output, "tool_call_id": "c0", "name": "python"},
             {"role": "assistant", "content": final},
@@ -134,8 +181,7 @@ def record(
         "truncated": False,
         "reward": outcome,
         "info": {"errored_turns": [], "guard_refusals": 0, "localiser_metrics": {"r_out": outcome}},
-        "turns": [{"visible_tokens": visible, "reasoning_chars": summary, "usage": {"completion_tokens": visible}}]
-        * 2,
+        "turns": [{"visible_tokens": visible, "reasoning_chars": 24, "usage": {"completion_tokens": visible}}] * 2,
         "visible_tokens": 2 * visible,
         "cost_usd": 0.01,
         "error": None,
@@ -145,7 +191,7 @@ def record(
 
 
 def test_a_clean_trajectory_is_accepted():
-    assert selection.rejection_reasons(record(), CRITERIA) == []
+    assert reasons(record()) == []
 
 
 @pytest.mark.parametrize(
@@ -155,20 +201,19 @@ def test_a_clean_trajectory_is_accepted():
         ({"box_count": 0, "outcome": 0.0}, "false_positive"),
         ({"box_count": 0, "outcome": 0.5, "final": answer([])}, "negative_unexamined"),
         ({"output": "{'z_vs_head': 1.0}"}, "unsupported_number"),
-        ({"visible": 3000}, "over_length"),
-        ({"summary": 4200}, "over_length"),
-        ({"visible": 1500, "summary": 3200}, "over_length"),
+        ({"reasoning": "word " * 1100}, "over_length"),
+        ({"final": "word " * 2100 + answer([[10, 10, 50, 50]])}, "over_length"),
         ({"arguments": "{not json"}, "cell_failed"),
         ({"final": "no json block"}, "answer_invalid"),
     ],
 )
 def test_each_failed_check_is_reported(changes, reason):
-    assert reason in selection.rejection_reasons(record(**changes), CRITERIA)
+    assert reason in reasons(record(**changes))
 
 
 def test_a_crashed_episode_is_rejected():
     crashed = record() | {"crash": "Traceback ...", "info": {}, "completed": False}
-    assert {"crashed", "no_answer"} <= set(selection.rejection_reasons(crashed, CRITERIA))
+    assert {"crashed", "no_answer"} <= set(reasons(crashed))
 
 
 def test_errored_and_recovered_turns_and_episode_errors_are_rejected():
@@ -177,9 +222,9 @@ def test_errored_and_recovered_turns_and_episode_errors_are_rejected():
     recovered = record()
     recovered["messages"][2]["truncated"] = True
     lost = record() | {"error": "BudgetExhausted: spent", "completed": False, "final_response": None}
-    assert "cell_failed" in selection.rejection_reasons(errored, CRITERIA)
-    assert "recovered_turn" in selection.rejection_reasons(recovered, CRITERIA)
-    assert {"episode_error", "no_answer"} <= set(selection.rejection_reasons(lost, CRITERIA))
+    assert "cell_failed" in reasons(errored)
+    assert "recovered_turn" in reasons(recovered)
+    assert {"episode_error", "no_answer"} <= set(reasons(lost))
 
 
 def test_an_examined_empty_answer_on_a_lesion_free_slice_is_accepted():
@@ -188,7 +233,7 @@ def test_an_examined_empty_answer_on_a_lesion_free_slice_is_accepted():
         outcome=1.0,
         final="Nothing stands out.\n```json\n" + json.dumps({"boxes": [], "search_complete": True}) + "\n```",
     )
-    assert selection.rejection_reasons(clean, CRITERIA) == []
+    assert reasons(clean) == []
 
 
 def test_quotas_cap_each_image_and_stratum_and_take_distinct_images_first():
@@ -202,8 +247,8 @@ def test_quotas_cap_each_image_and_stratum_and_take_distinct_images_first():
 
 def test_stats_count_reasons_per_stratum():
     records = [record(), record(outcome=0.1, attempt=1)]
-    reasons = [selection.rejection_reasons(r, CRITERIA) for r in records]
-    stats = selection.selection_stats(records, reasons, records[:1], {"s/l/single/skull": 1})
+    why = [reasons(r) for r in records]
+    stats = selection.selection_stats(records, why, records[:1], {"s/l/single/skull": 1})
     assert stats["accepted"] == 1 and stats["kept"] == 1 and stats["rejection_reasons"] == {"low_outcome": 1}
     assert stats["strata"]["s/l/single/skull"] == {
         "images_sampled": 1,
@@ -226,13 +271,12 @@ def test_sft_row_is_the_vision_tool_call_shape():
     assert final == {"role": "assistant", "content": record()["final_response"]}
 
 
-def test_empty_think_mode_drops_the_summary_and_its_length_charge():
+def test_empty_think_mode_drops_the_reasoning_and_its_length_charge():
     call = export.sft_row(record(), "empty")["prompt"][2]
     assert "reasoning_content" not in call
-    uncharged = selection.Criteria(
-        max_turn_tokens=2048, max_think_tokens=1024, max_episode_tokens=6144, count_think=False
-    )
-    assert selection.rejection_reasons(record(summary=4200), uncharged) == []
+    long = record(reasoning="word " * 1100)
+    assert "over_length" in rejections(long)
+    assert rejections(long, think="empty") == {}
     assert set(export.THINK_MODES) == {"summary", "raw", "empty"}
 
 
@@ -244,12 +288,30 @@ def test_raw_think_mode_keeps_the_reasoning_verbatim_and_records_its_provenance(
     assert "raw reasoning" in meta["think"] and "not a summary" in meta["think"]
 
 
-def test_records_from_before_raw_reasoning_are_charged_their_summary_length():
-    old = record()
-    old["turns"] = [{**turn, "reasoning_summary_chars": 4200} for turn in old["turns"]]
-    for turn in old["turns"]:
-        del turn["reasoning_chars"]
-    assert "over_length" in selection.rejection_reasons(old, CRITERIA)
+def test_turn_tokens_count_what_each_turn_generates_under_the_template():
+    episode = record()
+    lengths = selection.turn_tokens(export.sft_row(episode, "raw"), WORDS)
+    call = "Check the bright region.\n</think>\n\n<tool_call>\n<function=python>\n<parameter=code>\n"
+    call += "print(crop_stats(10, 10, 50, 50))\n</parameter>\n</function>\n</tool_call><|im_end|>"
+    final = "\n</think>\n\n" + episode["final_response"] + "<|im_end|>"
+    assert lengths == [(4, len(call.split())), (0, len(final.split()))]
+
+
+def test_lengths_come_from_the_rendered_text_not_the_teachers_character_count():
+    # The record's reasoning_chars (24) put 1,100 words of reasoning at 6 tokens; the rendered think block holds them.
+    long = record(reasoning="word " * 1100)
+    assert rejections(long)["over_length"] == {"think": [[0, 1100]]}
+    short = record()
+    short["turns"] = [{**turn, "reasoning_chars": 4200} for turn in short["turns"]]
+    assert rejections(short) == {}
+
+
+def test_over_length_names_each_budget_it_exceeds():
+    tight = selection.Criteria(max_turn_tokens=16, max_think_tokens=3, max_episode_tokens=20)
+    over = rejections(record(), tight)["over_length"]
+    lengths = selection.turn_tokens(export.sft_row(record(), "raw"), WORDS)
+    assert over == {"think": [[0, 4]], "turn": [[1, lengths[1][1]]], "episode": sum(t for _, t in lengths)}
+    assert lengths[0][1] <= 16 < lengths[1][1]
 
 
 def test_spend_cap_waits_for_in_flight_requests_and_never_overshoots():
@@ -607,7 +669,7 @@ def contradiction_record(
 def test_quotes_that_match_the_tool_output_are_not_contradictions(reasoning, final):
     episode = contradiction_record(reasoning, final)
     assert selection.tool_contradictions(episode) == []
-    assert "tool_contradiction" not in selection.rejection_reasons(episode, CRITERIA)
+    assert "tool_contradiction" not in reasons(episode)
 
 
 @pytest.mark.parametrize(
@@ -627,9 +689,42 @@ def test_a_misquoted_tool_result_rejects_the_episode(reasoning, final, quantity)
     episode = contradiction_record(reasoning, final)
     found = selection.tool_contradictions(episode)
     assert [entry["quantity"] for entry in found] == [quantity] and found[0]["turn"] == 1
-    assert "tool_contradiction" in selection.rejection_reasons(episode, CRITERIA)
-    stats = selection.selection_stats([episode], [selection.rejection_reasons(episode, CRITERIA)], [], {})
+    assert "tool_contradiction" in reasons(episode)
+    stats = selection.selection_stats([episode], [reasons(episode)], [], {})
     assert stats["tool_contradiction_rejections"] == 1
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "output"),
+    [
+        (
+            "The left region has mean 0.5526, and its mirror has mean only 0.3021.",
+            "{'mean': 0.5526, 'mirror_mean': 0.3021, 'mean_diff': 0.2505}",
+        ),
+        (
+            "Grid: (110,90) mean 0.242 vs (335,90) 0.145.",
+            "{'mean': 0.0175}\n[(110, 90, 0.242, 0.2), (335, 90, 0.145)]",
+        ),
+        ("Deep white matter is symmetric (mean diff ~0.02).", "{'mean_diff': -0.0201, 'mean': 0.3275}"),
+        ("Medians 0.2627 vs 0.302. The difference in median is ~0.04.", "{'median': 0.2627}, {'median': 0.302}"),
+        (
+            "The profile showed the bright band spanning x=150-190 at y=225. I'll give [152, 208, 198, 258].",
+            "{'box': [150, 90, 180, 120], 'mean': 0.6234}",
+        ),
+    ],
+)
+def test_values_printed_under_another_label_or_worked_out_are_not_contradictions(reasoning, output):
+    episode = contradiction_record(reasoning, answer([[1, 2, 3, 4]]), output)
+    assert selection.tool_contradictions(episode) == []
+
+
+def test_rejection_details_name_what_failed():
+    found = rejections(record(output="{'z_vs_head': 1.0}", outcome=0.3))
+    assert found["unsupported_number"] == ["2.31"] and found["low_outcome"] is None
+    misquoted = rejections(
+        contradiction_record("The crop's z-score of 3.41 stands out.", answer([[150, 90, 180, 120]]))
+    )
+    assert misquoted["tool_contradiction"][0]["quoted"] == "3.41"
 
 
 def test_free_form_prints_and_unseen_quantities_are_read_permissively():

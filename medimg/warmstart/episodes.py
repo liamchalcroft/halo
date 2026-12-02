@@ -40,7 +40,8 @@ RECORDED_INFO = (
 
 @dataclass(frozen=True)
 class StudentProtocol:
-    """What the student runs under, read from its GRPO config: the environment config and the output budgets."""
+    """What the student runs under, read from its GRPO config: the environment config, the output budgets and the
+    chat template (a path under the checkout) its turns render with."""
 
     environment: EnvironmentConfig
     max_turn_tokens: int
@@ -48,6 +49,7 @@ class StudentProtocol:
     max_episode_tokens: int
     images_field: str
     gold_field: str
+    chat_template: str
 
 
 def load_protocol(config_path: Path) -> StudentProtocol:
@@ -65,6 +67,7 @@ def load_protocol(config_path: Path) -> StudentProtocol:
         max_episode_tokens=config["rollout_max_episode_tokens"],
         images_field=config["images_field"],
         gold_field=environment.environment_kwargs.get("gold_field", "boxes"),
+        chat_template=config["chat_template"],
     )
 
 

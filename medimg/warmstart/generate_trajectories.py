@@ -48,6 +48,7 @@ image = (
     .add_local_dir(REPO / "halo", f"{ROOT}/halo", ignore=ignore)
     .add_local_dir(REPO / "medimg", f"{ROOT}/medimg", ignore=ignore)
     .add_local_file(REPO / STUDENT_CONFIG, f"{ROOT}/{STUDENT_CONFIG}")
+    .add_local_dir(REPO / "jinja-templates", f"{ROOT}/jinja-templates")
 )
 with image.imports():
     from medimg.warmstart import stages

@@ -7,6 +7,8 @@ from typing import Any
 STAGES = ("all", "generate", "select", "test")
 # The student's GRPO config, whose protocol the teacher plays under.
 STUDENT_CONFIG = "examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-armB.yaml"
+# The warm-start SFT's config, whose base model's tokenizer measures a demonstration's turns.
+SFT_CONFIG = "medimg/warmstart/sft_qwen3.5-4b-lora.yaml"
 # The environment variable each backend's client reads its key from (teacher.OpenAITeacher and CHAT_TEACHERS).
 API_KEYS = {"openai": "OPENAI_API_KEY", "tokenfactory": "NEBIUS_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 THINK_MODES = ("summary", "raw", "empty")

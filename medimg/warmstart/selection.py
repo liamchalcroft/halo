@@ -9,12 +9,31 @@ import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from medimg.env import rewards
+from medimg.warmstart import export
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 _NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?%?(?![\w])")
 _JSON_BLOCK = re.compile(r"```json.*?```", re.DOTALL)
+# Where the model points, not what a tool measured: a box or point literal (closed or cut short), a bare box (four
+# comma-separated integers), an x/y/column coordinate or extent.
+_LOCATION = re.compile(
+    r"[\[(]\s*[~≈]?\s*\d+(?:\s*,\s*\d+){1,3}(?![\d.])|(?<![\d.])\d+(?:\s*,\s*\d+){3}(?![\d.])"
+    r"|(?i:(?<![a-z])(?:[xy]|column|row)\s*(?:≈|~|=|:)?\s*~?\s*\d+(?:\.\d+)?(?:\s*(?:-|\u2011|\u2013|to)\s*\d+(?:\.\d+)?)?)"
+)
+_LIST_MARKER = re.compile(r"(?m)^(\s*(?:[-*+]\s+)?(?:\*\*)?)\d+[.)](?=\s|\*)")
+# A count with a thousands separator (``7,676 px``); a three-digit lead is a coordinate pair (``114,213``).
+_THOUSANDS = re.compile(r"(?<![\d,\[(])(\d{1,2}),(\d{3})(?![\d,])")
+# A bound (``≤50 px``), a ratio (``7×``) or a size (``12×10 px``) the model states, not a value it quotes.
+_ESTIMATE = re.compile(
+    r"(?:≤|≥|<=|>=|<|>|\b(?:under|below|above|over)\s)\s*~?\s*-?\d+(?:\.\d+)?%?|\d+(?:\.\d+)?\s*×\s*(?:\d+(?:\.\d+)?)?"
+)
+_RANGE = re.compile(r"(?<![\w.])(-?\d+(?:\.\d+)?)(%?)\s*(?:-|\u2011|\u2013|to)\s*(-?\d+(?:\.\d+)?)(%?)(?![\w.])")
+_APPROXIMATE = re.compile(r"(?i)(?:~|≈|\babout|\baround|\broughly|\bapproximately|\bnearly)\s*$")
 _VALUE = r"(?:np\.\w+\()?(-?\d+(?:\.\d+)?)"
 # A labelled number a cell printed: a dict entry (``'z_vs_head': 2.31``) or a ``label: value`` / ``label = value`` line.
 _PRINTED = re.compile(r"['\"]?([A-Za-z][\w \-]*?)['\"]?\s*[:=]\s*" + _VALUE)
@@ -28,25 +47,24 @@ _QUOTED = re.compile(
 )
 _BOX = re.compile(r"\[\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\]")
 _CODE_BOX = re.compile(r"(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)")
-_SENTENCE_END = re.compile(r"(?<!\d)[.!?](?!\d)|\n")
+# A full stop before a space ends a sentence even after a number (``at y=225. I'll give``); a decimal point does not.
+_SENTENCE_END = re.compile(r"[.!?](?=\s|$)|\n")
+# A difference the model works out between two values (``the difference in median is 0.04``), not a printed value.
+_DIFFERENCE = re.compile(r"(?i)(?:difference|diff|\u0394)\s+(?:in|of)\s+(?:the\s+)?$")
 # Past-tense reporting verbs: they present a sentence's box as something a tool printed, not a plan or a proposal.
 _ATTRIBUTION = re.compile(r"(?i)\b(returned|printed|reported|listed|gave|showed)\b")
 BOX_TOLERANCE_PX = 1
-# Characters per student token, to estimate a reasoning summary's length from its text.
-CHARS_PER_TOKEN = 4
 
 
 @dataclass(frozen=True)
 class Criteria:
     """``min_outcome`` on lesion slices; ``negative_min_outcome`` on lesion-free ones, where 1 means an empty answer
     after both hemispheres were examined. The token limits are the student's per-turn, thinking and per-episode
-    budgets; ``count_think`` charges each turn's reasoning (summary or raw) to them, as the export then writes it into
-    the turn's think block."""
+    budgets, charged with what :func:`turn_tokens` measures."""
 
     max_turn_tokens: int
     max_think_tokens: int
     max_episode_tokens: int
-    count_think: bool = True
     min_outcome: float = 0.5
     negative_min_outcome: float = 1.0
 
@@ -70,22 +88,54 @@ def tool_cells(record: dict[str, Any]) -> list[tuple[str | None, str | None]]:
     ]
 
 
-def _quoted_value_matches(quoted: str, pool: list[float]) -> bool:
-    """A quote rounds a value: ``0.62`` matches 0.6234, ``62%`` matches 0.62."""
+def _supports(quoted: str, pool: list[float], approximate: bool = False) -> bool:
+    """A quote rounds or truncates a pool value: ``0.62`` matches 0.6234 and 0.6291, ``62%`` matches 0.62, an unsigned
+    quote matches a value's magnitude, and an approximate integer's trailing zeros are not significant (``~3200``
+    matches 3186)."""
     text = quoted.rstrip("%")
     decimals = len(text.partition(".")[2])
-    candidates = [(float(text), decimals)]
+    unit = 10.0**-decimals
+    if approximate and not decimals and text.strip("-") != "0":
+        unit = 10.0 ** (len(text) - len(text.rstrip("0")))
+    candidates = [(float(text), unit)]
     if quoted.endswith("%"):
-        candidates.append((float(text) / 100, decimals + 2))
-    return any(abs(v - q) <= 0.5 * 10**-d + 1e-9 for q, d in candidates for v in pool)
+        candidates.append((float(text) / 100, unit / 100))
+    negative = text.startswith("-")
+    for value in pool:
+        if negative and value > 0:
+            continue
+        for target, step in candidates:
+            gap = abs(value) - abs(target)
+            if abs(gap) <= 0.5 * step + 1e-9 or 0 <= gap < step:
+                return True
+    return False
+
+
+def _range_supported(match: re.Match, pool: list[float]) -> bool:
+    """A quoted range summarises the values it spans: it holds when one pool value (by magnitude) lies inside it."""
+    low, high = match.group(1), match.group(3)
+    decimals = max(len(low.partition(".")[2]), len(high.partition(".")[2]))
+    a, b = sorted((abs(float(low)), abs(float(high))))
+    if match.group(2) or match.group(4):
+        a, b, decimals = a / 100, b / 100, decimals + 2
+    slack = 10.0**-decimals
+    return any(a - slack < abs(v) < b + slack for v in pool)
 
 
 def unsupported_numbers(final_text: str, sources: list[str]) -> list[str]:
-    """Numbers the final text quotes outside its answer block that no source (tool outputs, cell code, the prompt)
-    holds to the precision quoted."""
-    pool = [float(n.rstrip("%")) for text in sources for n in _NUMBER.findall(text)]
-    claims = _NUMBER.findall(_JSON_BLOCK.sub("", final_text))
-    return [n for n in claims if not _quoted_value_matches(n, pool)]
+    """Numbers the final text quotes outside its answer block that no source (tool outputs, cell code, the prompt, the
+    answer block) holds at the precision quoted. Not quotes, so never checked: locations (box and point literals,
+    x/y coordinates), list markers, bounds, ratios and sizes, and a range that spans a source value."""
+    pool = [float(n.rstrip("%")) for text in sources for n in _NUMBER.findall(text.replace("\u2212", "-"))]
+    text = _JSON_BLOCK.sub("", final_text).replace("\u2212", "-")
+    text = _LIST_MARKER.sub(r"\1", _LOCATION.sub(" ", text))
+    text = _ESTIMATE.sub(" ", _THOUSANDS.sub(r"\1\2", text))
+    text = _RANGE.sub(lambda m: " " if _range_supported(m, pool) else m.group(0), text)
+    return [
+        m.group(0)
+        for m in _NUMBER.finditer(text)
+        if not _supports(m.group(0), pool, bool(_APPROXIMATE.search(text[max(0, m.start() - 16) : m.start()])))
+    ]
 
 
 def _quantity(label: str) -> str | None:
@@ -134,16 +184,22 @@ def _box_matches(box: tuple[int, ...], boxes: list[tuple[int, ...]]) -> bool:
     return any(all(abs(a - b) <= BOX_TOLERANCE_PX for a, b in zip(box, other, strict=True)) for other in boxes)
 
 
-def _misquotes(text: str, printed: dict[str, list[float]], boxes: list[tuple[int, ...]]) -> list[dict[str, Any]]:
-    """The tool results ``text`` misquotes: a named quantity whose quoted value matches none the tools printed for it,
-    and a sentence presenting a box as tool output where no box it quotes is one the tools printed or a cell passed."""
+def _misquotes(
+    text: str, printed: dict[str, list[float]], everything: list[float], boxes: list[tuple[int, ...]]
+) -> list[dict[str, Any]]:
+    """The tool results ``text`` misquotes: a named quantity whose quoted value matches none the tools printed for it
+    nor any number they printed at all (a mirror box's ``mirror_mean`` is quoted as its mean, a grid prints bare
+    tuples), and a sentence presenting a box as tool output where no box it quotes is one the tools printed or a cell
+    passed."""
     found = []
     for match in _QUOTED.finditer(text):
         quantity, quoted = _quantity(match.group(1)), match.group(2)
         # A helper prints rounded floats, so a quote without decimals is a threshold or a rough figure, not a quote.
         if quantity is None or not printed.get(quantity) or "." not in quoted:
             continue
-        if not _quote_matches(quoted, printed[quantity]):
+        if _DIFFERENCE.search(text[max(0, match.start() - 24) : match.start()]):
+            continue
+        if not _quote_matches(quoted, printed[quantity]) and not _supports(quoted, everything):
             found.append({"quantity": quantity, "quoted": quoted, "printed": sorted(set(printed[quantity]))[:8]})
     for sentence in _SENTENCE_END.split(text):
         quoted_boxes = [tuple(map(int, b)) for b in _BOX.findall(sentence)]
@@ -158,11 +214,13 @@ def tool_contradictions(record: dict[str, Any]) -> list[dict[str, Any]]:
     contradicts what the cells printed before it, read deterministically from labelled numbers and boxes; each entry
     names the turn. A quantity the cells never printed under its name is not checked."""
     printed: dict[str, list[float]] = defaultdict(list)
+    everything: list[float] = []
     boxes: list[tuple[int, ...]] = []
     found, turn = [], 0
     for message in record["messages"]:
         if message["role"] == "tool":
             output = message["content"] or ""
+            everything.extend(float(n.rstrip("%")) for n in _NUMBER.findall(output))
             for line in output.splitlines():
                 _read_printed(line, printed)
             boxes.extend(tuple(map(int, b)) for b in _BOX.findall(output))
@@ -174,60 +232,100 @@ def tool_contradictions(record: dict[str, Any]) -> list[dict[str, Any]]:
                 tuple(map(int, b)) for b in _CODE_BOX.findall(_cell_code(call["function"]["arguments"]) or "")
             )
         text = f"{message.get('reasoning_content') or ''}\n{_JSON_BLOCK.sub('', message.get('content') or '')}"
-        found.extend({"turn": turn, **entry} for entry in _misquotes(text.replace("\u2212", "-"), printed, boxes))
+        found.extend(
+            {"turn": turn, **entry} for entry in _misquotes(text.replace("\u2212", "-"), printed, everything, boxes)
+        )
         turn += 1
     return found
 
 
-def rejection_reasons(record: dict[str, Any], criteria: Criteria) -> list[str]:
-    """Every reason ``record`` fails the acceptance checks; empty when it passes."""
-    reasons = []
+def turn_tokens(row: dict[str, Any], tokenizer: "PreTrainedTokenizerBase") -> list[tuple[int, int]]:
+    """(reasoning tokens, generated tokens) of each assistant turn of the SFT ``row`` as the student generates it,
+    counted by ``tokenizer``, which carries the student's chat template: a turn generates the
+    render through it less the render of what precedes it with the generation prompt. Raises when the template renders
+    an earlier turn differently once a later one follows, since that difference is no turn's generation."""
+
+    def render(messages: list[dict], generation_prompt: bool) -> str:
+        return tokenizer.apply_chat_template(
+            messages, tools=row["tools"], tokenize=False, add_generation_prompt=generation_prompt
+        )
+
+    def count(text: str) -> int:
+        return len(tokenizer.encode(text, add_special_tokens=False))
+
+    messages, lengths = row["prompt"], []
+    for index, message in enumerate(messages):
+        if message["role"] != "assistant":
+            continue
+        prompt, through = render(messages[:index], True), render(messages[: index + 1], False)
+        if not through.startswith(prompt):
+            raise ValueError(f"the chat template re-renders the conversation before assistant message {index}")
+        # The newline after the end-of-turn token is the template's, not generated.
+        generated = through[len(prompt) :].rstrip("\n")
+        lengths.append((count((message.get("reasoning_content") or "").strip()), count(generated)))
+    return lengths
+
+
+def _over_budget(lengths: list[tuple[int, int]], criteria: Criteria) -> dict[str, Any]:
+    """The budgets ``lengths`` exceeds: each turn over the think or turn cap as [turn, tokens], the episode's total."""
+    over: dict[str, Any] = {
+        "think": [[turn, think] for turn, (think, _) in enumerate(lengths) if think > criteria.max_think_tokens],
+        "turn": [[turn, total] for turn, (_, total) in enumerate(lengths) if total > criteria.max_turn_tokens],
+    }
+    episode = sum(total for _, total in lengths)
+    if episode > criteria.max_episode_tokens:
+        over["episode"] = episode
+    return {key: value for key, value in over.items() if value}
+
+
+def rejections(
+    record: dict[str, Any], criteria: Criteria, tokenizer: "PreTrainedTokenizerBase", think: str
+) -> dict[str, Any]:
+    """Every check ``record`` fails, each with what failed it (the unsupported numbers, the misquotes, the budgets
+    over) or ``None``; empty when it passes. The budgets are charged :func:`turn_tokens` of the record's SFT row under
+    ``think`` (one of ``export.THINK_MODES``), except on a record with a call whose arguments are not a code object:
+    it has no SFT row, and ``cell_failed`` rejects it."""
+    found: dict[str, Any] = {}
     info = record["info"]
     if record["crash"]:
-        reasons.append("crashed")
+        found["crashed"] = None
     if record["error"]:
-        reasons.append("episode_error")
+        found["episode_error"] = None
     if not record["completed"]:
-        reasons.append("truncated" if record["truncated"] else "no_answer")
+        found["truncated" if record["truncated"] else "no_answer"] = None
     answer = rewards.parse_answer(record["final_response"]) if record["completed"] else None
     if record["completed"] and answer is None:
-        reasons.append("answer_invalid")
+        found["answer_invalid"] = None
     cells = tool_cells(record)
     if not cells:
-        reasons.append("no_tool_call")
+        found["no_tool_call"] = None
     if info.get("errored_turns") or info.get("guard_refusals") or any(None in cell for cell in cells):
-        reasons.append("cell_failed")
+        found["cell_failed"] = None
     if any(m.get(flag) for m in record["messages"] for flag in ("truncated", "empty", "calls_rejected")):
-        reasons.append("recovered_turn")
+        found["recovered_turn"] = None
     if answer is not None and "localiser_metrics" in info:
         outcome = info["localiser_metrics"]["r_out"]
         if record["box_count"] and outcome < criteria.min_outcome:
-            reasons.append("low_outcome")
+            found["low_outcome"] = None
         if not record["box_count"] and len(answer.boxes):
-            reasons.append("false_positive")
+            found["false_positive"] = None
         elif not record["box_count"] and outcome < criteria.negative_min_outcome:
-            reasons.append("negative_unexamined")
+            found["negative_unexamined"] = None
         prompts = [m["content"] for m in record["messages"] if m["role"] in ("system", "user")]
         sources = [text for cell in cells for text in cell if text] + prompts
-        if unsupported_numbers(record["final_response"], sources):
-            reasons.append("unsupported_number")
-    if tool_contradictions(record):
-        reasons.append("tool_contradiction")
-    # Records written before raw reasoning existed name the length reasoning_summary_chars.
-    think = [
-        math.ceil(turn.get("reasoning_chars", turn.get("reasoning_summary_chars", 0)) / CHARS_PER_TOKEN)
-        if criteria.count_think
-        else 0
-        for turn in record["turns"]
-    ]
-    turn_tokens = [turn["visible_tokens"] + tokens for turn, tokens in zip(record["turns"], think, strict=True)]
-    if (
-        any(tokens > criteria.max_think_tokens for tokens in think)
-        or any(tokens > criteria.max_turn_tokens for tokens in turn_tokens)
-        or sum(turn_tokens) > criteria.max_episode_tokens
-    ):
-        reasons.append("over_length")
-    return reasons
+        unsupported = unsupported_numbers(
+            record["final_response"], sources + _JSON_BLOCK.findall(record["final_response"])
+        )
+        if unsupported:
+            found["unsupported_number"] = unsupported
+    contradictions = tool_contradictions(record)
+    if contradictions:
+        found["tool_contradiction"] = contradictions
+    if all(code is not None for code, _ in cells):
+        over = _over_budget(turn_tokens(export.sft_row(record, think), tokenizer), criteria)
+        if over:
+            found["over_length"] = over
+    return found
 
 
 def _rank(image: str) -> str:
