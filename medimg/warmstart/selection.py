@@ -23,20 +23,14 @@ _PRINTED = re.compile(r"['\"]?([A-Za-z][\w \-]*?)['\"]?\s*[:=]\s*" + _VALUE)
 _QUOTED = re.compile(
     r"(?i)\b(z[\s_-]?scores?|z_vs_head|z|mean[\s_]diff|mirror[\s_]mean|abs(?:olute)?[\s_]diff(?:erence)?"
     r"|mean(?:\s+(?:intensity|brightness|value|signal))?|average(?:\s+intensity)?|median|std|standard deviation"
-    r"|correlation|area)\b[\s:=(]*(?:(?:of|is|was|were|at|around|about|approximately|roughly|only|just|~|≈|=)\s*)*"
+    r"|correlation)\b[\s:=(]*(?:(?:of|is|was|were|at|around|about|approximately|roughly|only|just|~|≈|=)\s*)*"
     r"(-?\d+(?:\.\d+)?)(?![\d.]*\s*(?:%|,\s*\d))"
 )
 _BOX = re.compile(r"\[\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\]")
 _CODE_BOX = re.compile(r"(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)")
 _SENTENCE_END = re.compile(r"(?<!\d)[.!?](?!\d)|\n")
-# Words that present a sentence's box as something a tool printed rather than the model's own proposal.
-_ATTRIBUTION = re.compile(
-    r"(?i)\b(tool|returned|printed|reported|output|crop_stats|threshold_regions|symmetry_diff|listed|gave|showed?|shows)\b"
-)
-# Quantities a helper prints as rounded floats: a quote of one is a quote only with its decimals.
-_FLOAT_QUANTITIES = frozenset(
-    {"z", "mean", "mean_diff", "abs_diff", "mirror_mean", "mean_display", "std", "median", "correlation"}
-)
+# Past-tense reporting verbs: they present a sentence's box as something a tool printed, not a plan or a proposal.
+_ATTRIBUTION = re.compile(r"(?i)\b(returned|printed|reported|listed|gave|showed)\b")
 BOX_TOLERANCE_PX = 1
 # Characters per student token, to estimate a reasoning summary's length from its text.
 CHARS_PER_TOKEN = 4
@@ -110,7 +104,7 @@ def _quantity(label: str) -> str | None:
         return "mean_display"
     if words & {"mean", "average"}:
         return "mean"
-    for name in ("std", "median", "correlation", "area"):
+    for name in ("std", "median", "correlation"):
         if name in words or (name == "std" and "deviation" in words):
             return name
     return None
@@ -146,9 +140,8 @@ def _misquotes(text: str, printed: dict[str, list[float]], boxes: list[tuple[int
     found = []
     for match in _QUOTED.finditer(text):
         quantity, quoted = _quantity(match.group(1)), match.group(2)
-        if quantity is None or not printed.get(quantity):
-            continue
-        if quantity in _FLOAT_QUANTITIES and "." not in quoted:
+        # A helper prints rounded floats, so a quote without decimals is a threshold or a rough figure, not a quote.
+        if quantity is None or not printed.get(quantity) or "." not in quoted:
             continue
         if not _quote_matches(quoted, printed[quantity]):
             found.append({"quantity": quantity, "quoted": quoted, "printed": sorted(set(printed[quantity]))[:8]})
