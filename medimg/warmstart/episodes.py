@@ -14,7 +14,6 @@ from typing import Any
 import modal
 import yaml
 
-import medimg.env.environment  # noqa: F401  registers brain_localiser
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.episode_keys import COMPLETED_KEY, EPISODE_ERROR_KEY, TASK_IMAGES_KEY
@@ -22,6 +21,7 @@ from halo.environments.episodes.messages import EnvStep
 from halo.environments.registry import build_environment
 from halo.environments.rollouts.episode_loop import TurnGeneration, describe_exception, step_context_from_generation
 from halo.environments.tools.accounting import TOTAL_TOOL_CALLS_KEY
+from medimg.env.environment import MODAL_CELL_SANDBOX  # importing registers brain_localiser
 from medimg.warmstart.teacher import Attempt, BudgetExhausted, Teacher, TeacherRequestError, TeacherTurn, redact
 
 logger = logging.getLogger(__name__)
@@ -73,16 +73,16 @@ def build_isolated_environment(
 ) -> EnvironmentBase:
     """The student's environment with its cells moved to the ``modal`` backend on ``sandbox_image``, which carries the
     student image's numpy and scipy so a cell prints what it prints in a student rollout. ``sandbox_options`` (the
-    ``ModalSandbox`` keywords) override one CPU and 3 GiB, which run one cell at a time. Raises unless the sandbox
-    confines the cell."""
+    ``ModalSandbox`` keywords) override ``MODAL_CELL_SANDBOX``, one cell at a time. The environment keeps one sandbox
+    for every episode it plays; each episode's cells run as a user of their own in a directory of their own. Raises
+    unless the sandbox confines the cell."""
     config = protocol.environment.to_env_config()
     config.pop("allow_unisolated_sandbox", None)
     config["sandbox_backend"] = "modal"
     config["sandbox_options"] = {
         "image": sandbox_image,
         "app_name": app_name,
-        "cpu": 1.0,
-        "memory_mb": 3072,
+        **MODAL_CELL_SANDBOX,
         **sandbox_options,
     }
     env = build_environment(protocol.environment.environment_type, config)

@@ -19,7 +19,9 @@ environment_type: brain_localiser
 max_turns: 4
 environment_kwargs:
   gold_field: boxes
-  sandbox_backend: modal  # gVisor sandbox, network blocked, no secrets; bubblewrap does not run under Modal
+  # gVisor sandbox, network blocked, no secrets, one cell at a time at 0.25 cores and 512 MiB (the environment's
+  # MODAL_CELL_SANDBOX); bubblewrap does not run under Modal or HF Jobs
+  sandbox_backend: modal
 rewards:
   - source: environment
 

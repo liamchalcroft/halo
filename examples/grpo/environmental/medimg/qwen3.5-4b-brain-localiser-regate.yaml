@@ -22,10 +22,9 @@ environment_kwargs:
   gold_field: boxes
   outcome_weight: 0.98
   evidence_weight: 0.02
-  sandbox_backend: modal  # gVisor sandbox, network blocked, no secrets; bubblewrap does not run under Modal
-  sandbox_options:
-    cpu: 1.0  # one cell at a time per environment actor; numpy on one 480 x 480 slice
-    memory_mb: 2048
+  # gVisor sandbox, network blocked, no secrets, one cell at a time at 0.25 cores and 512 MiB (the environment's
+  # MODAL_CELL_SANDBOX); bubblewrap does not run under Modal or HF Jobs
+  sandbox_backend: modal
 rewards:
   - source: environment
 

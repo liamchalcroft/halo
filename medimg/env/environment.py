@@ -49,6 +49,16 @@ CREDENTIAL_ENV_VARS = (
 )
 # What the cell library needs in a Modal sandbox, pinned to the versions of Halo's lock.
 SANDBOX_PACKAGES = ("numpy==2.4.6", "scipy==1.17.1")
+# A numpy/scipy cell on the 480 x 480 slice peaks at ~120 MiB RSS and runs in ~0.3 s at 0.25 cores (Modal's floor is
+# 0.125). Cells never compile, so the build limit sits at the run limit.
+CELL_MEMORY_MB = 512
+# A Modal sandbox running one cell at a time, as one environment actor or teacher thread does.
+MODAL_CELL_SANDBOX = {
+    "cpu": 0.25,
+    "memory_mb": CELL_MEMORY_MB,
+    "memory_limit_mb": CELL_MEMORY_MB,
+    "compile_memory_limit_mb": CELL_MEMORY_MB,
+}
 
 LAST_TURN_NOTICE = "One turn left: reply now with your final JSON answer and no tool call."
 
@@ -103,11 +113,14 @@ def build_modal_image() -> Any:
 
 
 def resolve_sandbox_options(backend: str | None, options: dict | None) -> dict:
-    """``options`` for the resolved backend; on ``modal`` the cell's image unless the run names one."""
+    """``options`` for the resolved backend; on ``modal`` laid over :data:`MODAL_CELL_SANDBOX`, with the cell's image
+    unless the run names one."""
     options = dict(options or {})
-    if (backend or env_str("HALO_SANDBOX_BACKEND") or "local").lower() == "modal" and "image" not in options:
+    if (backend or env_str("HALO_SANDBOX_BACKEND") or "local").lower() != "modal":
+        return options
+    if "image" not in options:
         options["image"] = build_modal_image()
-    return options
+    return {**MODAL_CELL_SANDBOX, **options}
 
 
 def panel_frame(anatomy: rewards.Anatomy) -> dict:

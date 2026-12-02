@@ -234,10 +234,25 @@ def test_unisolated_sandbox_is_refused_when_a_credential_is_present(monkeypatch,
 
 def test_modal_options_keep_a_named_image_and_pass_other_backends_through(monkeypatch):
     assert environment.resolve_sandbox_options("local", {"cpu": 2}) == {"cpu": 2}
-    assert environment.resolve_sandbox_options("modal", {"image": "registry/tag"}) == {"image": "registry/tag"}
+    assert environment.resolve_sandbox_options("modal", {"image": "registry/tag"}) == {
+        **environment.MODAL_CELL_SANDBOX,
+        "image": "registry/tag",
+    }
     monkeypatch.setattr(environment, "build_modal_image", lambda: "built")
     monkeypatch.setenv("HALO_SANDBOX_BACKEND", "modal")
-    assert environment.resolve_sandbox_options(None, None) == {"image": "built"}
+    assert environment.resolve_sandbox_options(None, None) == {**environment.MODAL_CELL_SANDBOX, "image": "built"}
+
+
+def test_modal_cells_default_to_one_quarter_core_and_512_mib_and_a_run_overrides_them():
+    resolved = environment.resolve_sandbox_options("modal", {"image": "x", "cpu": 1.0, "memory_mb": 2048})
+    assert resolved == {
+        "image": "x",
+        "cpu": 1.0,
+        "memory_mb": 2048,
+        "memory_limit_mb": 512,
+        "compile_memory_limit_mb": 512,
+    }
+    assert environment.resolve_sandbox_options("modal", {"image": "x"})["cpu"] == 0.25
 
 
 def test_a_zero_turn_truncated_episode_grades_zero_with_finite_metrics(env):

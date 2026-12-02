@@ -4,6 +4,9 @@
 # Launch on Modal (H100:2), seed 1 or 2 (the run name carries both):
 #   modal run medimg/rl/modal_grpo.py --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-armA.yaml \
 #       --run-name armA-s1-qwen3.5-4b-brain-localiser --steps 100 --timeout-min 180 --overrides "--seed=1"
+# On Hugging Face Jobs (h200x2; tool cells stay in Modal Sandboxes):
+#   python3 -m medimg.rl.hf_jobs_grpo --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-armA.yaml \
+#       --run-name armA-s1-qwen3.5-4b-brain-localiser --steps 100 --timeout 4h --overrides="--seed=1"
 
 # --- Model ---
 model_name_or_path: /runs/sft/brainloc-sft-ws-merged-1-qwen3.5-4b/merged
@@ -20,14 +23,9 @@ environment_kwargs:
   gold_field: boxes
   outcome_weight: 1.0
   evidence_weight: 0.0
-  sandbox_backend: modal  # gVisor sandbox, network blocked, no secrets; bubblewrap does not run under Modal
-  sandbox_options:
-    # One cell at a time; a numpy/scipy cell on the 480 x 480 slice peaks at ~120 MiB RSS and runs in ~0.3 s at
-    # 0.25 cores (0.125 is Modal's floor). Python cells never compile, so both limits can sit at the container's size.
-    cpu: 0.25
-    memory_mb: 512
-    memory_limit_mb: 512
-    compile_memory_limit_mb: 512
+  # gVisor sandbox, network blocked, no secrets, one cell at a time at 0.25 cores and 512 MiB (the environment's
+  # MODAL_CELL_SANDBOX); bubblewrap does not run under Modal or HF Jobs
+  sandbox_backend: modal
 rewards:
   - source: environment
 
