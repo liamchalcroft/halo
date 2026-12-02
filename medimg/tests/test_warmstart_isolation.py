@@ -1,0 +1,100 @@
+"""The teacher's cells run where the API key is not: a network-blocked Modal Sandbox. Runs inside a Modal container
+(``modal run medimg/warmstart/generate_trajectories.py --stage test``), which can create sandboxes."""
+
+import os
+
+import numpy as np
+import pytest
+
+pytest.importorskip("halo.environments.environment_base", reason="needs the Halo image")
+if "MODAL_TASK_ID" not in os.environ:
+    pytest.skip("creates Modal Sandboxes: run inside a Modal container", allow_module_level=True)
+
+from PIL import Image
+
+from medimg.tests.brains import synthetic_brain
+from medimg.warmstart import episodes
+from medimg.warmstart.generate_trajectories import ROOT, SANDBOX_APP, STUDENT_CONFIG, sandbox_image
+from medimg.warmstart.teacher import Attempt, FakeTeacher, TeacherRequestError
+
+CANARY = "sk-canary-0123456789abcdef"
+# Reads the environment of every process the sandbox can see, and tries the API host.
+PROBE = f"""
+import os, socket
+seen = [k for k, v in os.environ.items() if {CANARY!r} in v or k == "OPENAI_API_KEY"]
+for pid in os.listdir("/proc"):
+    if pid.isdigit():
+        try:
+            if {CANARY!r}.encode() in open(f"/proc/{{pid}}/environ", "rb").read():
+                seen.append(pid)
+        except OSError:
+            pass
+try:
+    socket.create_connection(("api.openai.com", 443), timeout=5).close()
+    network = "open"
+except OSError:
+    network = "blocked"
+print("seen", seen, "network", network)
+"""
+
+
+@pytest.fixture(scope="module")
+def env():
+    os.environ["OPENAI_API_KEY"] = CANARY
+    protocol = episodes.load_protocol(ROOT / STUDENT_CONFIG)
+    built = episodes.build_isolated_environment(protocol, sandbox_image, SANDBOX_APP)
+    yield protocol, built
+    built.close()
+    del os.environ["OPENAI_API_KEY"]
+
+
+def test_a_cell_process_sees_no_key_and_no_network(env):
+    _, built = env
+    session = built.sandbox.open_session()
+    try:
+        result = session.run(PROBE, language="python", timeout=30)
+    finally:
+        session.close()
+    assert result.stdout.strip() == "seen [] network blocked", repr(result)
+
+
+def test_a_teacher_episode_runs_its_cells_in_the_sandbox(env, tmp_path):
+    protocol, built = env
+    path = tmp_path / "slice.png"
+    Image.fromarray(synthetic_brain(lesions=((150, 200, 190, 240),))).save(path)
+    row = {
+        "prompt": "A T2 brain MRI slice.",
+        "image": str(path),
+        "boxes": [[150, 200, 40, 40]],
+        "case_id": "synthetic",
+    }
+    record = episodes.play_teacher_episode(built, protocol, FakeTeacher(), row, Attempt(0, seed=0, temperature=1.0))
+    outputs = [m["content"] for m in record["messages"] if m["role"] == "tool"]
+    assert record["completed"] and record["info"]["errored_turns"] == []
+    assert len(outputs) == 2 and "most_asymmetric" in outputs[0] and "z_vs_head" in outputs[1]
+    assert CANARY not in str(record) and "[150, 200, 40, 40]" not in str(record["messages"])
+    assert np.isfinite(record["reward"])
+    summaries = [m.get("reasoning_content") for m in record["messages"] if m["role"] == "assistant"]
+    assert summaries == [
+        "Compare the hemispheres and list the bright regions first.",
+        "Measure the largest region.",
+    ] + ["Decide from the z-score."]
+
+
+class RefusingTeacher:
+    model = "refusing"
+
+    def respond(self, messages, tools, attempt):
+        raise TeacherRequestError("teacher request refused: BadRequestError", {"param": "reasoning_effort"})
+
+
+def test_a_refused_first_turn_is_recorded_not_raised(env, tmp_path):
+    protocol, built = env
+    path = tmp_path / "slice.png"
+    Image.fromarray(synthetic_brain()).save(path)
+    row = {"prompt": "A T2 brain MRI slice.", "image": str(path), "boxes": [], "case_id": "refused"}
+    record = episodes.play_teacher_episode(
+        built, protocol, RefusingTeacher(), row, Attempt(0, seed=0, temperature=1.0)
+    )
+    assert record["turns"] == [] and not record["completed"]
+    assert record["teacher_error"] == {"param": "reasoning_effort"} and "BadRequestError" in record["error"]

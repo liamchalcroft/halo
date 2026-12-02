@@ -1,0 +1,63 @@
+# Verified-trajectory warm start (draft, not yet run): LoRA SFT of Qwen3.5-4B on the teacher trajectories that
+# medimg/warmstart/generate_trajectories.py keeps, rendered under the same vision template the GRPO student is served
+# with. Rows are {prompt: [system, user (image part + text), assistant tool calls, tool replies, final answer], tools}
+# with image parts pointing at /data/brain_v3b/slices, so the run mounts halo-brain-data at /data and halo-runs at /runs.
+# Each assistant turn's think block holds the teacher's reasoning summary (OpenAI reasoning.summary), not raw
+# reasoning, unless the export ran with --think empty; stats.json states which (think_content).
+# Launch: python scripts/training/sft.py medimg/warmstart/sft_qwen3.5-4b-lora.yaml
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3.5-4B
+attn_implementation: flash_attention_2
+chat_template: jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja
+force_chat_template: true
+
+# --- Dataset ---
+dataset:
+- /runs/warmstart/<run_id>/sft.jsonl
+conversation_field: prompt
+tools_field: tools
+test_size: 0.05
+max_length: 8192  # one 480x480 slice (225 vision tokens) + system, tools and four turns; VLM rows are never truncated
+
+# --- LoRA on the language model only ---
+# The base, vision tower and merger included, is frozen under adapters (freeze_vision_tower is refused with use_peft),
+# and the regex below matches no module under model.visual.
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training ---
+train_on_completions_only: true
+assistant_message_template: "<|im_start|>assistant\n"
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 16
+num_train_epochs: 2.0
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 0.05
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output ---
+output_dir: checkpoints/sft-qwen3.5-4b-brain-localiser-warmstart-lora
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+
+# --- Tokens ---
+pad_token: <|endoftext|>
+eos_token: <|im_end|>

@@ -1,0 +1,528 @@
+import json
+import threading
+from types import SimpleNamespace
+
+import httpx
+import openai
+import pytest
+
+from medimg.warmstart import export, sampling, selection, teacher
+from medimg.warmstart.teacher import (
+    Attempt,
+    BudgetExhausted,
+    FakeTeacher,
+    OpenAITeacher,
+    Price,
+    SpendCap,
+    TeacherRequestError,
+)
+
+
+@pytest.fixture(autouse=True)
+def fresh_parameter_memory():
+    """Each test starts with no model known to refuse a parameter."""
+    teacher.unsupported_by_model.clear()
+    yield
+    teacher.unsupported_by_model.clear()
+
+
+CRITERIA = selection.Criteria(max_turn_tokens=2048, max_think_tokens=1024, max_episode_tokens=6144)
+
+
+def manifest_row(index: int, dataset: str, box_count: int, size_bin: str | None, stripped: bool, patient: str):
+    return {
+        "image": f"/data/{dataset}/{index}.png",
+        "dataset": dataset,
+        "box_count": box_count,
+        "size_bin": size_bin,
+        "skull_stripped": stripped,
+        "patient_id": patient,
+    }
+
+
+def rows() -> list[dict]:
+    out = []
+    for i in range(400):
+        out.append(manifest_row(i, "big", 1, "l", True, f"p{i % 40}"))
+    for i in range(20):
+        out.append(manifest_row(1000 + i, "rare", 2, "s", False, f"q{i % 5}"))
+    for i in range(120):
+        out.append(manifest_row(2000 + i, "normal", 0, None, i % 2 == 0, f"n{i}"))
+    return out
+
+
+def test_allocate_floors_every_stratum_and_sums_to_total():
+    alloc = sampling.allocate({"a": 900, "b": 9, "c": 1}, 20, power=0.5)
+    assert sum(alloc.values()) == 20
+    assert alloc["c"] == 1 and alloc["b"] >= 1 and alloc["a"] > alloc["b"]
+    assert sampling.allocate({"a": 900, "b": 100}, 10, power=1.0) == {"a": 9, "b": 1}
+    assert sampling.allocate({"a": 2, "b": 1}, 10, power=0.5) == {"a": 2, "b": 1}
+
+
+def test_stratified_sample_keeps_the_negative_share_and_spreads_patients():
+    data = rows()
+    sample = sampling.stratified_sample(data, 40, power=0.5, seed=0)
+    assert len(sample) == 40 == len({r["image"] for r in sample})
+    assert sum(not r["box_count"] for r in sample) == round(40 * 120 / len(data))
+    strata = {sampling.stratum_of(r) for r in sample}
+    assert strata == {sampling.stratum_of(r) for r in data}
+    big = [r for r in sample if r["dataset"] == "big"]
+    assert len({r["patient_id"] for r in big}) == len(big)
+    assert len({sampling.stratum_of(r) for r in sample[: len(strata)]}) == len(strata)
+    assert sample == sampling.stratified_sample(data, 40, power=0.5, seed=0)
+    assert sample != sampling.stratified_sample(data, 40, power=0.5, seed=1)
+
+
+def test_stratum_names_lesion_count_and_skull():
+    assert sampling.stratum_of(manifest_row(0, "arc", 3, "m", False, "x")) == "arc/m/multi/skull"
+    assert sampling.stratum_of(manifest_row(0, "ixi", 0, None, True, "x")) == "ixi/none/neg/stripped"
+
+
+def test_numbers_must_come_from_a_source_at_the_quoted_precision():
+    sources = ["{'mean': 0.6234, 'z_vs_head': 2.3127, 'inside': 0.41}", "crop_stats(140, 190, 190, 240)"]
+    text = 'Mean 0.62, z 2.31, 41% inside, box at 140. ```json\n{"boxes": [{"box": [1, 2, 3, 4]}]}\n```'
+    assert selection.unsupported_numbers(text, sources) == []
+    assert selection.unsupported_numbers("A T2 slice; z-score 3.9 there.", sources) == ["3.9"]
+    assert selection.unsupported_numbers("mean 0.63", sources) == ["0.63"]
+
+
+def answer(boxes: list[list[int]]) -> str:
+    payload = {"boxes": [{"box": b, "confidence": 0.7} for b in boxes], "search_complete": True}
+    return f"Found it, z 2.31.\n```json\n{json.dumps(payload)}\n```"
+
+
+def record(
+    final: str | None = None,
+    box_count: int = 1,
+    outcome: float = 0.8,
+    output: str = "{'z_vs_head': 2.3127}",
+    visible: int = 300,
+    image: str = "/a.png",
+    attempt: int = 0,
+    stratum: str = "s/l/single/skull",
+    arguments: str | None = None,
+    summary: int = 24,
+) -> dict:
+    final = answer([[10, 10, 50, 50]]) if final is None else final
+    call = {"id": "c0", "type": "function", "function": {"name": "python"}}
+    call["function"]["arguments"] = arguments or json.dumps({"code": "print(crop_stats(10, 10, 50, 50))"})
+    return {
+        "image": image,
+        "case_id": "case",
+        "attempt": attempt,
+        "stratum": stratum,
+        "box_count": box_count,
+        "model": "m",
+        "tools": [{"type": "function", "function": {"name": "python"}}],
+        "messages": [
+            {"role": "system", "content": "sys 480"},
+            {"role": "user", "content": "A T2 slice.", "images": [image]},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [call],
+                "thinking": "Check the bright region.",
+                "reasoning_content": "Check the bright region.",
+            },
+            {"role": "tool", "content": output, "tool_call_id": "c0", "name": "python"},
+            {"role": "assistant", "content": final},
+        ],
+        "final_response": final,
+        "completed": True,
+        "truncated": False,
+        "reward": outcome,
+        "info": {"errored_turns": [], "guard_refusals": 0, "localiser_metrics": {"r_out": outcome}},
+        "turns": [
+            {"visible_tokens": visible, "reasoning_summary_chars": summary, "usage": {"completion_tokens": visible}}
+        ]
+        * 2,
+        "visible_tokens": 2 * visible,
+        "cost_usd": 0.01,
+        "error": None,
+        "teacher_error": None,
+        "crash": None,
+    }
+
+
+def test_a_clean_trajectory_is_accepted():
+    assert selection.rejection_reasons(record(), CRITERIA) == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"outcome": 0.3}, "low_outcome"),
+        ({"box_count": 0, "outcome": 0.0}, "false_positive"),
+        ({"box_count": 0, "outcome": 0.5, "final": answer([])}, "negative_unexamined"),
+        ({"output": "{'z_vs_head': 1.0}"}, "unsupported_number"),
+        ({"visible": 3000}, "over_length"),
+        ({"summary": 4200}, "over_length"),
+        ({"visible": 1500, "summary": 3200}, "over_length"),
+        ({"arguments": "{not json"}, "cell_failed"),
+        ({"final": "no json block"}, "answer_invalid"),
+    ],
+)
+def test_each_failed_check_is_reported(changes, reason):
+    assert reason in selection.rejection_reasons(record(**changes), CRITERIA)
+
+
+def test_a_crashed_episode_is_rejected():
+    crashed = record() | {"crash": "Traceback ...", "info": {}, "completed": False}
+    assert {"crashed", "no_answer"} <= set(selection.rejection_reasons(crashed, CRITERIA))
+
+
+def test_errored_and_recovered_turns_and_episode_errors_are_rejected():
+    errored = record()
+    errored["info"]["errored_turns"] = [0]
+    recovered = record()
+    recovered["messages"][2]["truncated"] = True
+    lost = record() | {"error": "BudgetExhausted: spent", "completed": False, "final_response": None}
+    assert "cell_failed" in selection.rejection_reasons(errored, CRITERIA)
+    assert "recovered_turn" in selection.rejection_reasons(recovered, CRITERIA)
+    assert {"episode_error", "no_answer"} <= set(selection.rejection_reasons(lost, CRITERIA))
+
+
+def test_an_examined_empty_answer_on_a_lesion_free_slice_is_accepted():
+    clean = record(
+        box_count=0,
+        outcome=1.0,
+        final="Nothing stands out.\n```json\n" + json.dumps({"boxes": [], "search_complete": True}) + "\n```",
+    )
+    assert selection.rejection_reasons(clean, CRITERIA) == []
+
+
+def test_quotas_cap_each_image_and_stratum_and_take_distinct_images_first():
+    accepted = [record(image=f"/{i}.png", attempt=a) for i in range(4) for a in range(3)]
+    kept = selection.apply_quotas(accepted, {"s/l/single/skull": 4}, per_image_cap=2, stratum_cap_factor=1.5)
+    assert len(kept) == 6
+    assert {r["image"] for r in kept[:4]} == {f"/{i}.png" for i in range(4)}
+    assert all(sum(r["image"] == k["image"] for r in kept) <= 2 for k in kept)
+    assert all(r["attempt"] == 0 for r in kept[:4])
+
+
+def test_stats_count_reasons_per_stratum():
+    records = [record(), record(outcome=0.1, attempt=1)]
+    reasons = [selection.rejection_reasons(r, CRITERIA) for r in records]
+    stats = selection.selection_stats(records, reasons, records[:1], {"s/l/single/skull": 1})
+    assert stats["accepted"] == 1 and stats["kept"] == 1 and stats["rejection_reasons"] == {"low_outcome": 1}
+    assert stats["strata"]["s/l/single/skull"] == {
+        "images_sampled": 1,
+        "episodes": 2,
+        "accepted": 1,
+        "kept": 1,
+        "reasons": {"low_outcome": 1},
+    }
+
+
+def test_sft_row_is_the_vision_tool_call_shape():
+    row = export.sft_row(record(), "summary")
+    assert set(row) == {"prompt", "tools"}
+    system, user, call, tool, final = row["prompt"]
+    assert system == {"role": "system", "content": "sys 480"}
+    assert user["content"] == [{"type": "image", "image": "/a.png"}, {"type": "text", "text": "A T2 slice."}]
+    assert call["tool_calls"][0]["function"]["arguments"] == {"code": "print(crop_stats(10, 10, 50, 50))"}
+    assert call["reasoning_content"] == "Check the bright region." and "thinking" not in call
+    assert tool == {"role": "tool", "content": "{'z_vs_head': 2.3127}", "tool_call_id": "c0", "name": "python"}
+    assert final == {"role": "assistant", "content": record()["final_response"]}
+
+
+def test_empty_think_mode_drops_the_summary_and_its_length_charge():
+    call = export.sft_row(record(), "empty")["prompt"][2]
+    assert "reasoning_content" not in call
+    uncharged = selection.Criteria(
+        max_turn_tokens=2048, max_think_tokens=1024, max_episode_tokens=6144, count_think=False
+    )
+    assert selection.rejection_reasons(record(summary=4200), uncharged) == []
+    assert set(export.THINK_MODES) == {"summary", "empty"}
+
+
+def test_spend_cap_waits_for_in_flight_requests_and_never_overshoots():
+    cap = SpendCap(1.0)
+    cap.reserve(0.6)
+    granted = threading.Event()
+
+    def take():
+        cap.reserve(0.6)
+        granted.set()
+
+    waiter = threading.Thread(target=take)
+    waiter.start()
+    assert not granted.wait(0.2)
+    cap.settle(0.6, 0.3)
+    assert granted.wait(2.0)
+    waiter.join()
+    assert cap.spent_usd == pytest.approx(0.3) and cap.reserved_usd == pytest.approx(0.6)
+    with pytest.raises(BudgetExhausted):
+        cap.reserve(0.8)
+    assert cap.exhausted
+    cap.settle(0.6, 0.1)
+    with pytest.raises(BudgetExhausted):
+        cap.reserve(0.01)
+
+
+def test_usage_cost_bills_uncached_input_at_the_cache_write_price():
+    price = Price(input=8.0, cached_input=0.4, output=40.0, cache_write=10.0)
+    usage = {"prompt_tokens": 1_000_000, "cached_tokens": 500_000, "completion_tokens": 100_000}
+    assert teacher.usage_cost(usage, price) == pytest.approx(5.0 + 0.2 + 4.0)
+
+
+def test_resolve_model_prefers_the_strongest_listed_and_refuses_unpriced():
+    assert teacher.resolve_model(["gpt-5.4", "gpt-6.2-sol", "gpt-4o"], None) == "gpt-6.2-sol"
+    assert teacher.resolve_model(["gpt-5.4"], "gpt-5.4") == "gpt-5.4"
+    with pytest.raises(ValueError, match="not in this key"):
+        teacher.resolve_model(["gpt-5.4"], "gpt-6.2-astra")
+    with pytest.raises(ValueError, match="no entry in PRICES"):
+        teacher.resolve_model(["gpt-4o"], "gpt-4o")
+
+
+def test_redact_masks_keys_and_authorization_headers():
+    text = "Authorization: Bearer sk-proj-abcdefghijklmnop failed for sk-abcdefghijklmnopqrst"
+    assert "abcdefgh" not in teacher.redact(text)
+
+
+def test_response_input_maps_the_observation_to_responses_items():
+    messages = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:x"}}, {"type": "text", "text": "t"}],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "thinking": "r",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "python", "arguments": "{}"}}],
+        },
+        {"role": "tool", "content": "o", "tool_call_id": "c1", "name": "python"},
+        {"role": "assistant", "content": "done"},
+    ]
+    assert teacher.response_input(messages) == [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_image", "image_url": "data:x", "detail": "high"},
+                {"type": "input_text", "text": "t"},
+            ],
+        },
+        {"type": "function_call", "call_id": "c1", "name": "python", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": "o"},
+        {"role": "assistant", "content": "done"},
+    ]
+
+
+def test_response_tools_keep_the_schema():
+    schema = {"name": "python", "description": "d", "parameters": {"type": "object", "properties": {}}}
+    assert teacher.response_tools([{"type": "function", "function": schema}]) == [
+        {"type": "function", **schema, "strict": False}
+    ]
+
+
+def responses_output(calls: bool = True, summary: str = "Look at the left side.", status: str = "completed"):
+    output = [SimpleNamespace(type="reasoning", summary=[SimpleNamespace(type="summary_text", text=summary)])]
+    if calls:
+        output.append(
+            SimpleNamespace(type="function_call", call_id="c1", name="python", arguments='{"code": "print(1)"}')
+        )
+    else:
+        output.append(SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text="answer")]))
+    usage = SimpleNamespace(
+        input_tokens=1000,
+        output_tokens=500,
+        input_tokens_details=SimpleNamespace(cached_tokens=200),
+        output_tokens_details=SimpleNamespace(reasoning_tokens=400),
+    )
+    incomplete = SimpleNamespace(reason="max_output_tokens") if status == "incomplete" else None
+    return SimpleNamespace(
+        id="resp_1", model="gpt-6.2-sol", status=status, incomplete_details=incomplete, output=output, usage=usage
+    )
+
+
+class FakeResponses:
+    def __init__(self, refuse: str | None = None, error: Exception | None = None, **output):
+        self.refuse = refuse
+        self.error = error
+        self.output = output
+        self.requests = []
+
+    def create(self, **params):
+        self.requests.append(params)
+        if self.error is not None:
+            raise self.error
+        if self.refuse in params:
+            body = {"message": f"Unsupported parameter: {self.refuse}", "param": self.refuse}
+            raise api_error(openai.BadRequestError, 400, body | {"code": "unsupported_parameter"})
+        return responses_output(**self.output)
+
+
+def openai_teacher(responses: FakeResponses, budget: float = 10.0, effort: str | None = "high") -> OpenAITeacher:
+    client = SimpleNamespace(responses=responses)
+    return OpenAITeacher(client, "gpt-6.2-sol", SpendCap(budget), max_output_tokens=4000, reasoning_effort=effort)
+
+
+def test_openai_teacher_drops_a_refused_temperature_and_books_the_spend():
+    responses = FakeResponses(refuse="temperature")
+    model = openai_teacher(responses)
+    turn = model.respond([{"role": "user", "content": "x"}], [], Attempt(0, seed=1, temperature=0.7))
+    assert turn.tool_calls == [
+        {"id": "c1", "type": "function", "function": {"name": "python", "arguments": '{"code": "print(1)"}'}}
+    ]
+    assert turn.finish_reason == "tool_calls" and turn.reasoning == "Look at the left side."
+    assert turn.visible_tokens == 100 and turn.text == ""
+    assert "temperature" in responses.requests[0] and "temperature" not in responses.requests[1]
+    sent = responses.requests[1]
+    assert sent["reasoning"] == {"effort": "high", "summary": "auto"} and sent["store"] is False
+    assert sent["max_output_tokens"] == 4000 and "seed" not in sent
+    model.respond([{"role": "user", "content": "x"}], [], Attempt(1, seed=2, temperature=1.0))
+    assert len(responses.requests) == 3
+    per_turn = (800 * 2.0 + 200 * 0.1 + 500 * 10.0) / 1e6
+    assert model.spend_cap.spent_usd == pytest.approx(2 * per_turn)
+    assert model.spend_cap.reserved_usd == pytest.approx(0.0)
+
+
+def test_reasoning_effort_none_asks_for_no_summary_and_unset_sends_no_reasoning():
+    responses = FakeResponses()
+    openai_teacher(responses, effort="none").respond([{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0))
+    openai_teacher(responses, effort=None).respond([{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0))
+    assert responses.requests[0]["reasoning"] == {"effort": "none"}
+    assert "reasoning" not in responses.requests[1]
+
+
+def test_an_answer_and_a_cut_turn_map_to_chat_finish_reasons():
+    answer_turn = openai_teacher(FakeResponses(calls=False)).respond(
+        [{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0)
+    )
+    assert answer_turn.text == "answer" and answer_turn.tool_calls == [] and answer_turn.finish_reason == "stop"
+    cut = openai_teacher(FakeResponses(status="incomplete")).respond(
+        [{"role": "user", "content": "x"}], [], Attempt(0, 1, 1.0)
+    )
+    assert cut.finish_reason == "length"
+
+
+def test_openai_teacher_stops_at_the_cap_before_sending():
+    responses = FakeResponses()
+    model = openai_teacher(responses, budget=0.01)
+    with pytest.raises(BudgetExhausted):
+        model.respond([{"role": "user", "content": "x"}], [], Attempt(0, seed=1, temperature=1.0))
+    assert responses.requests == []
+
+
+def test_fake_teacher_calls_twice_then_answers_from_the_crop():
+    fake, attempt = FakeTeacher(), Attempt(0, seed=0, temperature=1.0)
+    first = fake.respond([{"role": "user", "content": "x"}], [], attempt)
+    assert "threshold_regions" in json.loads(first.tool_calls[0]["function"]["arguments"])["code"]
+    history = [
+        {"role": "assistant", "content": ""},
+        {"role": "tool", "content": "{'regions': [{'box': [1, 2, 30, 40]}]}"},
+    ]
+    second = fake.respond(history, [], attempt)
+    assert json.loads(second.tool_calls[0]["function"]["arguments"])["code"] == "print(crop_stats(1, 2, 30, 40))"
+    crop = "{'box': [1, 2, 30, 40], 'z_vs_head': 2.5}"
+    final = fake.respond(
+        [*history, {"role": "assistant", "content": ""}, {"role": "tool", "content": crop}], [], attempt
+    )
+    assert final.tool_calls == [] and '"box": [1, 2, 30, 40]' in final.text and "2.5" in final.text
+    assert all(turn.reasoning for turn in (first, second, final))
+
+
+def api_error(cls, status: int, body: dict):
+    response = httpx.Response(
+        status,
+        request=httpx.Request("POST", "https://api.openai.com/v1/chat/responses"),
+        headers={"x-request-id": "req_123"},
+    )
+    return cls(body["message"], response=response, body=body)
+
+
+IMAGE_MESSAGE = {
+    "role": "user",
+    "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 400}}],
+}
+
+
+def test_a_refused_request_raises_with_its_diagnostics_and_no_key():
+    body = {
+        "message": "Function tools with reasoning_effort are not supported; key sk-abcdefghijklmnopqrstu",
+        "param": "reasoning_effort",
+        "code": "unsupported_parameter",
+    }
+    responses = FakeResponses(error=api_error(openai.BadRequestError, 400, body))
+    tools = [{"type": "function", "function": {"name": "python", "parameters": {}}}]
+    with pytest.raises(TeacherRequestError) as caught:
+        openai_teacher(responses).respond([IMAGE_MESSAGE], tools, Attempt(0, seed=3, temperature=1.0))
+    details = caught.value.details
+    assert details["error_class"] == "BadRequestError" and details["status_code"] == 400
+    assert details["param"] == "reasoning_effort" and details["request_id"] == "req_123"
+    request = details["request"]
+    assert request["reasoning"] == {"effort": "high", "summary": "auto"} and request["tools"] == ["python"]
+    assert request["images"] == [{"bytes": 300, "detail": "high"}] and request["input"] == ["user"]
+    assert request["temperature"] == 1.0 and request["max_output_tokens"] == 4000
+    assert "abcdefgh" not in json.dumps(details) + str(caught.value)
+    assert len(responses.requests) == 1
+
+
+def test_an_authentication_failure_is_not_retried():
+    error = api_error(
+        openai.AuthenticationError, 401, {"message": "Incorrect API key provided", "code": "invalid_api_key"}
+    )
+    responses = FakeResponses(error=error)
+    with pytest.raises(TeacherRequestError, match="AuthenticationError"):
+        openai_teacher(responses).respond([{"role": "user", "content": "x"}], [], Attempt(0, seed=1, temperature=1.0))
+    assert len(responses.requests) == 1
+
+
+def test_a_turn_records_its_request_and_response_shape():
+    turn = openai_teacher(FakeResponses()).respond([IMAGE_MESSAGE], [], Attempt(0, seed=1, temperature=1.0))
+    assert turn.response == {
+        "id": "resp_1",
+        "model": "gpt-6.2-sol",
+        "status": "completed",
+        "finish_reason": "tool_calls",
+        "refusal": None,
+        "content_chars": 0,
+        "reasoning_summary_chars": len("Look at the left side."),
+        "tool_calls": 1,
+    }
+    assert turn.request["input"] == ["user"] and turn.request["store"] is False
+
+
+def test_the_responses_temperature_refusal_is_dropped_and_remembered_for_the_model():
+    body = {
+        "message": "Unsupported parameter: 'temperature' is not supported with this model.",
+        "type": "invalid_request_error",
+        "param": "temperature",
+        "code": None,
+    }
+    responses = FakeResponses(error=api_error(openai.BadRequestError, 400, body))
+
+    def refuse_temperature(**params):
+        responses.requests.append(params)
+        if "temperature" in params:
+            raise responses.error
+        return responses_output()
+
+    responses.create = refuse_temperature
+    turn = openai_teacher(responses).respond(
+        [{"role": "user", "content": "x"}], [], Attempt(1, seed=1, temperature=0.7)
+    )
+    assert turn.tool_calls and [("temperature" in r) for r in responses.requests] == [True, False]
+    openai_teacher(responses).respond([{"role": "user", "content": "x"}], [], Attempt(2, seed=2, temperature=1.0))
+    assert "temperature" not in responses.requests[2]
+    assert teacher.unsupported_by_model == {"gpt-6.2-sol": {"temperature"}}
+
+
+def test_the_unsupported_parameter_is_read_from_the_message_when_param_is_missing():
+    message = "Unsupported parameter: 'temperature' is not supported with this model."
+    error = api_error(openai.BadRequestError, 400, {"message": message, "param": None, "code": None})
+    assert teacher.find_unsupported_param(error) == "temperature"
+    other = api_error(openai.BadRequestError, 400, {"message": "Invalid image", "param": "input", "code": None})
+    assert teacher.find_unsupported_param(other) is None
+
+
+def test_stats_say_when_attempts_differ_only_by_the_models_sampling():
+    sent, unsent = record(), record(attempt=1)
+    sent["turns"] = [{**t, "request": {"temperature": 1.0}} for t in sent["turns"]]
+    unsent["turns"] = [{**t, "request": {}} for t in unsent["turns"]]
+    stats = selection.selection_stats([sent, unsent], [[], []], [], {"s/l/single/skull": 1})
+    assert stats["turns_with_temperature"] == 2 and stats["turns_without_temperature"] == 2
+    assert stats["attempt_diversity"].startswith("the model's own sampling")
