@@ -14,25 +14,21 @@ from typing import Any
 from halo.entrypoints.eval_contract import TrainingContract
 from halo.environments.episodes.episode_keys import TASK_IMAGES_KEY
 from halo.environments.rollouts.eval_runner import collect_results
-from halo.environments.sandbox.limits import SANDBOX_DEFAULT_MEMORY_MB
 from halo.inference.openai_client import build_openai_client
-from medimg.env.environment import build_modal_image
+from medimg.env.environment import CELL_MEMORY_MB, build_modal_image
 from medimg.eval import records
 from medimg.warmstart import episodes
 
 logger = logging.getLogger(__name__)
 
 SANDBOX_APP = "halo-eval-sandbox"
-# A cell waits on the sandbox round trip far longer than it computes, so a pass's sandbox runs more cells than it has
-# CPUs; each gets the default 1 GiB, and none compiles.
-SANDBOX_CPU = 2.0
-SANDBOX_CELLS = 16
 
 
 @dataclass(frozen=True)
 class SeedPass:
     """Everything one pass needs, picklable for a spawned process. ``rows`` are :mod:`medimg.eval.records` split rows
-    and ``data_root`` the directory their image ids are relative to."""
+    and ``data_root`` the directory their image ids are relative to. The pass's sandbox runs ``sandbox_cells`` cells at
+    once on ``sandbox_cpu`` cores, each cell under the environment's per-cell memory limit."""
 
     model: str
     training_config: str
@@ -45,6 +41,8 @@ class SeedPass:
     seed: int
     rows: list[dict[str, Any]]
     data_root: str
+    sandbox_cells: int
+    sandbox_cpu: float
 
 
 async def _collect(env, examples, client, rollout, concurrency: int) -> list[dict]:
@@ -72,10 +70,9 @@ def play_seed(job: SeedPass) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         protocol,
         build_modal_image(),
         SANDBOX_APP,
-        cpu=SANDBOX_CPU,
-        max_concurrency=SANDBOX_CELLS,
-        memory_mb=SANDBOX_CELLS * SANDBOX_DEFAULT_MEMORY_MB,
-        compile_memory_limit_mb=SANDBOX_DEFAULT_MEMORY_MB,
+        cpu=job.sandbox_cpu,
+        max_concurrency=job.sandbox_cells,
+        memory_mb=job.sandbox_cells * CELL_MEMORY_MB,
     )
     try:
         rollout = replace(
