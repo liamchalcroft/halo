@@ -25,17 +25,8 @@ import tempfile
 
 import modal
 
-from medimg.rl.colocated import (
-    CHAT_TEMPLATE,
-    TILELANG_INSTALL,
-    VENV,
-    VLLM_ARGS,
-    VLLM_IMAGE,
-    VSITE,
-    WANDB_PROJECT,
-    run_colocated,
-    server_env,
-)
+from medimg.rl.colocated import TILELANG_INSTALL, VLLM_ARGS, WANDB_PROJECT, run_colocated, server_env
+from medimg.vllm_server import CHAT_TEMPLATE, VENV, VLLM_IMAGE, VSITE
 
 logger = logging.getLogger("modal_grpo")
 

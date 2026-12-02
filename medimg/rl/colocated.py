@@ -9,18 +9,15 @@ import logging
 import os
 import pathlib
 import shlex
-import signal
 import subprocess
-import time
 import urllib.request
+
+from medimg import vllm_server
+from medimg.vllm_server import VENV, VSITE, stop, tee, wait_health
 
 logger = logging.getLogger(__name__)
 
-CHAT_TEMPLATE = "jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja"
 VLLM_ARGS = '--limit-mm-per-prompt \'{"image":1,"video":0}\' --enable-auto-tool-choice --tool-call-parser qwen3_xml'
-VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0"
-VENV = "/opt/vllm-venv"
-VSITE = f"{VENV}/lib/python3.12/site-packages"
 WANDB_PROJECT = "halo-brain-localiser"
 # fla-core 0.6 refuses the gated chunk_bwd_dqkwg backward (Qwen3.5/3.6 GatedDeltaNet) on Hopper under the image's
 # Triton (< 3.7.1, fla #640) unless TileLang is importable, which it then dispatches to. --no-deps keeps NGC's torch.
@@ -60,19 +57,6 @@ NCCL_ENV = {
 }
 
 
-def _wait_health(url: str, proc: subprocess.Popen, timeout_s: float) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"vLLM exited with {proc.returncode} before /health answered")
-        try:
-            urllib.request.urlopen(f"{url}/health", timeout=5)
-            return
-        except OSError:
-            time.sleep(5)
-    raise TimeoutError(f"{url}/health did not answer in {timeout_s:.0f}s")
-
-
 def _served_prompt_logprobs(url: str, model: str) -> list[float]:
     body = {"model": model, "prompt": PROBE_TEXT, "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": 0}
     req = urllib.request.Request(
@@ -84,30 +68,11 @@ def _served_prompt_logprobs(url: str, model: str) -> list[float]:
     return [next(iter(row.values()))["logprob"] for row in rows]
 
 
-def _tee(cmd: str, log: pathlib.Path, prefix: str, env: dict, cwd: str = "/workspace") -> subprocess.Popen:
-    return subprocess.Popen(
-        ["bash", "-o", "pipefail", "-c", f"{cmd} 2>&1 | tee {log} | sed -u 's/^/[{prefix}] /'"],
-        env=env,
-        cwd=cwd,
-        start_new_session=True,
-    )
-
-
 def server_env(gpu: str) -> dict:
-    """vLLM's clean environment: none of the NGC trainer image's LD_LIBRARY_PATH, Triton or CUDA 13.2 settings."""
+    """The served engine's environment with weight sync over the loopback NCCL group."""
     return {
-        "PATH": f"{VENV}/bin:/usr/local/cuda-13.0/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "LD_LIBRARY_PATH": "/usr/local/nvidia/lib64:/usr/local/nvidia/lib:/usr/local/cuda-13.0/lib64",
-        "CUDA_HOME": "/usr/local/cuda-13.0",
-        "PYTHONPATH": "/opt/vllm_patches:/opt/nccl_compat",
-        "PYTHONHASHSEED": "0",
-        "HOME": "/root",
-        "HF_HOME": "/cache/hf",
-        "HF_TOKEN": os.environ.get("HF_TOKEN", ""),
-        "CUDA_VISIBLE_DEVICES": gpu,
+        **vllm_server.server_env(gpu),
         "VLLM_SERVER_DEV_MODE": "1",
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
-        "VLLM_ENFORCE_STRICT_TOOL_CALLING": "0",
         "VLLM_NCCL_SO_PATH": f"{VSITE}/nvidia/nccl/lib/libnccl.so.2",
         **NCCL_ENV,
     }
@@ -158,11 +123,11 @@ def run_colocated(
         f"--reasoning-parser qwen3 --chat-template /workspace/{chat_template} {vllm_args}"
     )
     logger.info("server: %s", server_cmd)
-    server = _tee(server_cmd, out / "vllm.log", "vllm", env, cwd="/tmp")
-    url = "http://127.0.0.1:8000"
+    server = tee(server_cmd, out / "vllm.log", "vllm", env, cwd="/tmp")
+    url = vllm_server.URL
     result: dict = {"run_dir": str(out), "model": model}
     try:
-        _wait_health(url, server, 900)
+        wait_health(url, server, 900)
         before = _served_prompt_logprobs(url, model)
         logger.info("served probe before training: mean logprob %.5f", sum(before) / len(before))
 
@@ -179,7 +144,7 @@ def run_colocated(
             f"--model_name_or_path={shlex.quote(model)} --max_steps={steps} --output_dir={out}/output {overrides}"
         )
         logger.info("trainer: %s", train_cmd)
-        rc = _tee(train_cmd, out / "trainer.log", "trainer", trainer_env).wait()
+        rc = tee(train_cmd, out / "trainer.log", "trainer", trainer_env).wait()
         result["trainer_returncode"] = rc
 
         after = _served_prompt_logprobs(url, model)
@@ -192,10 +157,6 @@ def run_colocated(
         }
         logger.info("served probe: %s", json.dumps(result["served_probe"]))
     finally:
-        os.killpg(server.pid, signal.SIGTERM)
-        try:
-            server.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            os.killpg(server.pid, signal.SIGKILL)
+        stop(server)
         (out / "result.json").write_text(json.dumps(result, indent=1))
     return result
