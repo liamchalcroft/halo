@@ -45,6 +45,7 @@ def sft_row(record: dict[str, Any], think: str) -> dict[str, Any]:
 
 def sft_meta(record: dict[str, Any]) -> dict[str, Any]:
     return {
+        "run_id": record.get("run_id"),
         "image": record["image"],
         "case_id": record["case_id"],
         "stratum": record["stratum"],

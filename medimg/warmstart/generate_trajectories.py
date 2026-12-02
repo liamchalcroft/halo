@@ -4,6 +4,9 @@ then deterministic selection and the SFT-VLM export, all under halo-runs:/warmst
     modal run medimg/warmstart/generate_trajectories.py --run-id <id> --images 128 --attempts 3 --budget-usd 40
     modal run medimg/warmstart/generate_trajectories.py --run-id <id> --dry-run --images 4 --attempts 2
     modal run medimg/warmstart/generate_trajectories.py --run-id <id> --stage select --min-outcome 0.6 --think empty
+    modal run medimg/warmstart/generate_trajectories.py --run-id <top-up> --stage generate --images 60 --attempts 5 \
+        --only-strata '*/s/*/*,*/*/multi/*,mslesseg/*/*/*' --exclude-images-from <earlier-run>
+    modal run medimg/warmstart/generate_trajectories.py --run-id <merged> --stage select --from-runs <run>,<top-up>
     modal run medimg/warmstart/generate_trajectories.py --stage test
 """
 
@@ -73,6 +76,17 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
         f.writelines(json.dumps(row, default=float) + "\n" for row in rows)
 
 
+def _read_plan(run_id: str) -> dict:
+    path = OUT / run_id / "plan.json"
+    if not path.exists():
+        raise FileNotFoundError(f"no plan.json for run {run_id!r} under {OUT}; check the run id")
+    return json.loads(path.read_text())
+
+
+def _split(text: str) -> list[str]:
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
 def _training_rows() -> list[dict]:
     """The student's GRPO rows joined to their manifest rows, which carry the strata fields."""
     manifest = {SLICES + row["image"]: row for row in _read_jsonl(MANIFEST)}
@@ -123,10 +137,14 @@ def generate(
     power: float,
     seed: int,
     max_episodes: int,
+    only_strata: list[str],
+    exclude_images_from: list[str],
 ) -> dict:
     """Teacher episodes, attempt by attempt over the sample, appended to raw.jsonl; episodes already there are skipped,
-    so a stopped run resumes, and ``max_episodes`` (0: all) runs only the first ones still to do. Stops starting
-    episodes once the spend cap is reached. An episode that fails is written with its reason and never ends the run."""
+    so a stopped run resumes, and ``max_episodes`` (0: all) runs only the first ones still to do. The sample is drawn
+    from the training rows whose stratum matches ``only_strata`` (shell patterns; none: all) and whose image no run in
+    ``exclude_images_from`` sampled. Stops starting episodes once the spend cap is reached. An episode that fails is
+    written with its reason and never ends the run."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     for name in ("medimg", __name__):
         logging.getLogger(name).setLevel(logging.INFO)
@@ -134,7 +152,11 @@ def generate(
     out = OUT / run_id
     out.mkdir(parents=True, exist_ok=True)
     protocol = episodes.load_protocol(ROOT / STUDENT_CONFIG)
-    sample = sampling.stratified_sample(_training_rows(), images, power=power, seed=seed)
+    used = {entry["image"] for run in exclude_images_from for entry in _read_plan(run)["images"]}
+    pool = [row for row in _training_rows() if row["image"] not in used and sampling.in_strata(row, only_strata)]
+    if len(pool) < images:
+        raise ValueError(f"only {len(pool)} training rows match {only_strata} outside {exclude_images_from}")
+    sample = sampling.stratified_sample(pool, images, power=power, seed=seed)
     teacher = _build_teacher(dry_run, model, budget_usd, max_output_tokens, reasoning_effort)
     plan = {
         "model": teacher.model,
@@ -148,6 +170,9 @@ def generate(
             "max_output_tokens": max_output_tokens,
             "reasoning_effort": reasoning_effort,
             "max_episodes": max_episodes,
+            "only_strata": only_strata,
+            "exclude_images_from": exclude_images_from,
+            "pool_rows": len(pool),
         },
         "sampled": dict(Counter(sampling.stratum_of(row) for row in sample)),
         "images": [{"image": row["image"], "stratum": sampling.stratum_of(row)} for row in sample],
@@ -226,18 +251,23 @@ def generate(
 
 @app.function(**worker, timeout=1800)
 def select(
-    run_id: str,
+    output_id: str,
+    run_ids: list[str],
     min_outcome: float,
     negative_min_outcome: float,
     per_image_cap: int,
     stratum_cap_factor: float,
     think: str,
+    lesion_free_fraction: float,
 ) -> dict:
-    """Acceptance checks and quotas over raw.jsonl; writes sft.jsonl, sft_meta.jsonl (line-aligned), rejections.jsonl
-    and stats.json. ``think`` (one of ``export.THINK_MODES``) fills each assistant turn's think block with the teacher's
-    reasoning summary or leaves it empty."""
+    """Acceptance checks over the raw.jsonl of every run in ``run_ids``, per-stratum quotas over their accepted records
+    together (each stratum's sampled count summed over the runs' plans), and lesion-free rows capped at
+    ``lesion_free_fraction`` of the export. Writes sft.jsonl, sft_meta.jsonl (line-aligned), rejections.jsonl and
+    stats.json under ``output_id``. ``think`` (one of ``export.THINK_MODES``) fills each assistant turn's think block with
+    the teacher's reasoning summary or leaves it empty."""
     runs.reload()
-    out = OUT / run_id
+    out = OUT / output_id
+    out.mkdir(parents=True, exist_ok=True)
     protocol = episodes.load_protocol(ROOT / STUDENT_CONFIG)
     criteria = selection.Criteria(
         max_turn_tokens=protocol.max_turn_tokens,
@@ -247,29 +277,42 @@ def select(
         negative_min_outcome=negative_min_outcome,
         count_think=think == "summary",
     )
-    plan = json.loads((out / "plan.json").read_text())
-    records = _read_jsonl(out / "raw.jsonl")
+    plans = {run: _read_plan(run) for run in run_ids}
+    sampled = Counter()
+    for plan in plans.values():
+        sampled.update(plan["sampled"])
+    records = [record | {"run_id": run} for run in run_ids for record in _read_jsonl(OUT / run / "raw.jsonl")]
     reasons = [selection.rejection_reasons(record, criteria) for record in records]
     accepted = [record for record, why in zip(records, reasons, strict=True) if not why]
-    kept = selection.apply_quotas(accepted, plan["sampled"], per_image_cap, stratum_cap_factor)
+    quota_kept = selection.apply_quotas(accepted, sampled, per_image_cap, stratum_cap_factor)
+    kept = selection.cap_lesion_free(quota_kept, lesion_free_fraction)
     _write_jsonl(out / "sft.jsonl", [export.sft_row(record, think) for record in kept])
     _write_jsonl(out / "sft_meta.jsonl", [export.sft_meta(record) for record in kept])
     _write_jsonl(
         out / "rejections.jsonl",
         [
-            {"image": r["image"], "attempt": r["attempt"], "stratum": r["stratum"], "reasons": why}
+            {
+                "run_id": r["run_id"],
+                "image": r["image"],
+                "attempt": r["attempt"],
+                "stratum": r["stratum"],
+                "reasons": why,
+            }
             for r, why in zip(records, reasons, strict=True)
             if why
         ],
     )
     stats = {
-        "run_id": run_id,
-        "model": plan["model"],
+        "output_id": output_id,
+        "runs": {run: {"model": plan["model"], "params": plan["params"]} for run, plan in plans.items()},
         "criteria": asdict(criteria),
         "think_content": export.THINK_CONTENT[think],
         "per_image_cap": per_image_cap,
         "stratum_cap_factor": stratum_cap_factor,
-        **selection.selection_stats(records, reasons, kept, plan["sampled"]),
+        "lesion_free_fraction_cap": lesion_free_fraction,
+        "lesion_free_dropped_by_cap": len(quota_kept) - len(kept),
+        "kept_lesion_free_fraction": round(sum(not r["box_count"] for r in kept) / len(kept), 4) if kept else None,
+        **selection.selection_stats(records, reasons, kept, dict(sampled)),
     }
     (out / "stats.json").write_text(json.dumps(stats, indent=1) + "\n")
     runs.commit()
@@ -303,11 +346,17 @@ def main(
     per_image_cap: int = 2,
     stratum_cap_factor: float = 1.5,
     think: str = "summary",
+    only_strata: str = "",
+    exclude_images_from: str = "",
+    from_runs: str = "",
+    lesion_free_fraction: float = 0.22,
 ) -> None:
     if stage not in STAGES:
         raise SystemExit(f"--stage must be one of {STAGES}")
     if think not in ("summary", "empty"):
         raise SystemExit("--think must be summary (the teacher's reasoning summary) or empty")
+    if not 0 <= lesion_free_fraction < 1:
+        raise SystemExit("--lesion-free-fraction must be in [0, 1)")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if stage == "test":
         code = test_in_image.remote(["medimg/tests/test_warmstart.py", "medimg/tests/test_warmstart_isolation.py"])
@@ -329,8 +378,19 @@ def main(
             power,
             seed,
             max_episodes,
+            _split(only_strata),
+            _split(exclude_images_from),
         )
         logger.info(json.dumps(summary, indent=1, default=str))
     if stage in ("all", "select"):
-        stats = select.remote(run_id, min_outcome, negative_min_outcome, per_image_cap, stratum_cap_factor, think)
+        stats = select.remote(
+            run_id,
+            _split(from_runs) or [run_id],
+            min_outcome,
+            negative_min_outcome,
+            per_image_cap,
+            stratum_cap_factor,
+            think,
+            lesion_free_fraction,
+        )
         logger.info(json.dumps({k: v for k, v in stats.items() if k != "strata"}, indent=1))

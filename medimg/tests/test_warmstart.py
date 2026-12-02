@@ -526,3 +526,35 @@ def test_stats_say_when_attempts_differ_only_by_the_models_sampling():
     stats = selection.selection_stats([sent, unsent], [[], []], [], {"s/l/single/skull": 1})
     assert stats["turns_with_temperature"] == 2 and stats["turns_without_temperature"] == 2
     assert stats["attempt_diversity"].startswith("the model's own sampling")
+
+
+def test_strata_patterns_select_hard_rows():
+    patterns = ["*/s/*/*", "*/*/multi/*", "mslesseg/*/single/*"]
+    assert sampling.in_strata(manifest_row(0, "arc", 1, "s", False, "x"), patterns)
+    assert sampling.in_strata(manifest_row(0, "soop", 3, "l", False, "x"), patterns)
+    assert sampling.in_strata(manifest_row(0, "mslesseg", 1, "m", True, "x"), patterns)
+    assert not sampling.in_strata(manifest_row(0, "msd_brain", 1, "l", True, "x"), patterns)
+    assert not sampling.in_strata(manifest_row(0, "mslesseg", 0, None, True, "x"), patterns)
+    assert sampling.in_strata(manifest_row(0, "ixi", 0, None, True, "x"), [])
+
+
+def test_lesion_free_rows_are_capped_at_their_fraction_across_strata():
+    lesion = [record(image=f"/l{i}.png") for i in range(7)]
+    negatives = [
+        record(image=f"/n{stratum}{i}.png", box_count=0, stratum=f"{stratum}/none/neg/skull")
+        for stratum in ("a", "b")
+        for i in range(5)
+    ]
+    kept = selection.cap_lesion_free(lesion + negatives, 0.22)
+    kept_negatives = [r for r in kept if not r["box_count"]]
+    assert len(kept_negatives) == 1 and len(kept) == 8
+    two = selection.cap_lesion_free(lesion * 2 + negatives, 0.22)
+    assert {r["stratum"] for r in two if not r["box_count"]} == {"a/none/neg/skull", "b/none/neg/skull"}
+    assert selection.cap_lesion_free(lesion + negatives, 0.0) == lesion
+    assert len(selection.cap_lesion_free(lesion + negatives, 0.99)) == 17
+
+
+def test_stats_tell_runs_apart():
+    first, second = record() | {"run_id": "ws-1"}, record() | {"run_id": "top-up"}
+    stats = selection.selection_stats([first, second], [[], []], [second], {"s/l/single/skull": 2})
+    assert stats["strata"]["s/l/single/skull"]["kept"] == 1 and stats["kept"] == 1

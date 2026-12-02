@@ -2,6 +2,7 @@
 lesions and skull state, lesion-free slices at their natural share, and a deterministic, patient-spread pick inside each
 stratum."""
 
+import fnmatch
 import hashlib
 import math
 from collections import defaultdict
@@ -12,6 +13,12 @@ def stratum_of(row: dict) -> str:
     lesions = "neg" if not row["box_count"] else "single" if row["box_count"] == 1 else "multi"
     skull = "stripped" if row["skull_stripped"] else "skull"
     return f"{row['dataset']}/{row['size_bin'] or 'none'}/{lesions}/{skull}"
+
+
+def in_strata(row: dict, patterns: list[str]) -> bool:
+    """Whether ``row``'s stratum matches any of the shell-style ``patterns`` (``*/s/*/*`` is every small-lesion
+    stratum, ``*/*/multi/*`` every multi-lesion one); no patterns match everything."""
+    return not patterns or any(fnmatch.fnmatchcase(stratum_of(row), pattern) for pattern in patterns)
 
 
 def allocate(counts: dict[str, int], total: int, power: float) -> dict[str, int]:

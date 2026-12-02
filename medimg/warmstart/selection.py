@@ -144,19 +144,38 @@ def apply_quotas(
     return kept
 
 
+def cap_lesion_free(kept: list[dict[str, Any]], fraction: float) -> list[dict[str, Any]]:
+    """``kept`` with lesion-free records cut so they make at most ``fraction`` (< 1) of the rows, the ones kept taken
+    round-robin across their strata in each stratum's quota order; lesion records are untouched and order is kept."""
+    negatives: dict[str, list[dict]] = defaultdict(list)
+    for record in kept:
+        if not record["box_count"]:
+            negatives[record["stratum"]].append(record)
+    lesion_rows = len(kept) - sum(map(len, negatives.values()))
+    allowed = math.floor(fraction * lesion_rows / (1 - fraction) + 1e-9)
+    order = [
+        group[index]
+        for index in range(max(map(len, negatives.values()), default=0))
+        for _, group in sorted(negatives.items())
+        if index < len(group)
+    ]
+    chosen = {id(record) for record in order[:allowed]}
+    return [record for record in kept if record["box_count"] or id(record) in chosen]
+
+
 def selection_stats(
     records: list[dict[str, Any]], reasons: list[list[str]], kept: list[dict[str, Any]], sampled: dict[str, int]
 ) -> dict[str, Any]:
     """Counts per stratum (images sampled, episodes, accepted, kept), rejection reasons overall and per stratum, the
     kept outcome, and the spend."""
-    kept_ids = {(r["image"], r["attempt"]) for r in kept}
+    kept_ids = {(r.get("run_id"), r["image"], r["attempt"]) for r in kept}
     strata: dict[str, Counter] = defaultdict(Counter)
     reasons_by_stratum: dict[str, Counter] = defaultdict(Counter)
     for record, why in zip(records, reasons, strict=True):
         counts = strata[record["stratum"]]
         counts["episodes"] += 1
         counts["accepted"] += not why
-        counts["kept"] += (record["image"], record["attempt"]) in kept_ids
+        counts["kept"] += (record.get("run_id"), record["image"], record["attempt"]) in kept_ids
         reasons_by_stratum[record["stratum"]].update(why)
     outcomes = [r["info"]["localiser_metrics"]["r_out"] for r in kept]
     requests = [turn.get("request") or {} for r in records for turn in r["turns"]]
