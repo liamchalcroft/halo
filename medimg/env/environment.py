@@ -7,6 +7,7 @@ never in the sandbox, and the sandbox must confine its program unless the run op
 import base64
 import io
 import logging
+import os
 from typing import Any
 
 import numpy as np
@@ -34,6 +35,17 @@ from medimg.env import rewards, tools
 
 logger = logging.getLogger(__name__)
 
+# Credentials whose presence forbids running model-written code without confinement, even when allowed by config.
+CREDENTIAL_ENV_VARS = (
+    "MODAL_TOKEN_ID",
+    "MODAL_TOKEN_SECRET",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "OPENAI_API_KEY",
+    "WHITECIRCLE_API_KEY",
+    "WANDB_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+)
 # What the cell library needs in a Modal sandbox, pinned to the versions of Halo's lock.
 SANDBOX_PACKAGES = ("numpy==2.4.6", "scipy==1.17.1")
 
@@ -165,6 +177,13 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
                     "does not confine it: it could read the trainer's files and the environment variables of its "
                     "processes. Use sandbox_backend: modal (or bubblewrap without network), or set "
                     "allow_unisolated_sandbox: true for a trusted test run."
+                )
+            present = sorted(name for name in CREDENTIAL_ENV_VARS if os.environ.get(name))
+            if present:
+                raise ValueError(
+                    f"{type(self).__name__}: allow_unisolated_sandbox is set but {', '.join(present)} is in this "
+                    "process's environment, which unconfined model-written code could read. Use sandbox_backend: "
+                    "modal, or run without those credentials."
                 )
             logger.warning(
                 "%s: allow_unisolated_sandbox is set, so model-written code runs on %s without confinement and can "

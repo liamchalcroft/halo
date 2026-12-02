@@ -56,6 +56,12 @@ def build(**kwargs):
     return build_environment("brain_localiser", config.to_env_config())
 
 
+@pytest.fixture(autouse=True)
+def _no_credentials(monkeypatch):
+    for name in environment.CREDENTIAL_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def env():
     built = build()
@@ -215,6 +221,13 @@ def test_an_unconfined_sandbox_is_refused_unless_the_run_opts_in(caplog):
     with caplog.at_level("WARNING"):
         build().close()
     assert "without confinement" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["HF_TOKEN", "WHITECIRCLE_API_KEY", "MODAL_TOKEN_SECRET"])
+def test_unisolated_sandbox_is_refused_when_a_credential_is_present(monkeypatch, name):
+    monkeypatch.setenv(name, "x")
+    with pytest.raises(ValueError, match=name):
+        build()
 
 
 def test_modal_options_keep_a_named_image_and_pass_other_backends_through(monkeypatch):

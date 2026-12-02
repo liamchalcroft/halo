@@ -19,8 +19,7 @@ environment_type: brain_localiser
 max_turns: 4
 environment_kwargs:
   gold_field: boxes
-  sandbox_backend: local  # unconfined: bubblewrap does not run under gVisor (Modal)
-  allow_unisolated_sandbox: true  # gate run only: no secrets in the trainer environment
+  sandbox_backend: modal  # gVisor sandbox, network blocked, no secrets; bubblewrap does not run under Modal
 rewards:
   - source: environment
 
