@@ -38,7 +38,10 @@ PENALTIES_OFF = {"presence_penalty": 0.0, "frequency_penalty": 0.0}
 SERVER = "http://127.0.0.1:8000"
 SERVED_NAME = "student"
 SANDBOX_APP = "halo-eval-sandbox"
-SANDBOX_CPU = 8
+# A cell waits on the sandbox round trip far longer than it computes, so the sandbox runs more cells than it has
+# CPUs; each gets the default 1 GiB, and none compiles.
+SANDBOX_CPU = 8.0
+SANDBOX_CELLS = 32
 OUT = pathlib.Path(modal_sft.RUNS) / "eval"
 MANIFESTS = {"brain_val": "/data/brain_v3b/manifest.jsonl", "nova": "/data/nova/manifest.jsonl"}
 
@@ -48,7 +51,7 @@ with modal_sft.image.imports():
     from halo.entrypoints.eval_contract import TrainingContract
     from halo.environments.episodes.episode_keys import TASK_IMAGES_KEY
     from halo.environments.rollouts.eval_runner import collect_results
-    from halo.environments.sandbox.limits import SANDBOX_DEFAULT_COMPILE_MEMORY_MB
+    from halo.environments.sandbox.limits import SANDBOX_DEFAULT_MEMORY_MB
     from halo.inference.openai_client import build_openai_client
     from medimg.env.environment import build_modal_image
     from medimg.eval import records
@@ -117,8 +120,10 @@ def evaluate(
             protocol,
             build_modal_image(),
             SANDBOX_APP,
-            cpu=float(SANDBOX_CPU),
-            memory_mb=SANDBOX_CPU * SANDBOX_DEFAULT_COMPILE_MEMORY_MB,
+            cpu=SANDBOX_CPU,
+            max_concurrency=SANDBOX_CELLS,
+            memory_mb=SANDBOX_CELLS * SANDBOX_DEFAULT_MEMORY_MB,
+            compile_memory_limit_mb=SANDBOX_DEFAULT_MEMORY_MB,
         )
         rollout = replace(
             contract.rollout_config(env), model_name=SERVED_NAME, min_p=0.0, repetition_penalty=1.0, **sampler

@@ -69,15 +69,22 @@ def load_protocol(config_path: Path) -> StudentProtocol:
 
 
 def build_isolated_environment(
-    protocol: StudentProtocol, sandbox_image: modal.Image, app_name: str, cpu: float = 1.0, memory_mb: int = 3072
+    protocol: StudentProtocol, sandbox_image: modal.Image, app_name: str, **sandbox_options: Any
 ) -> EnvironmentBase:
     """The student's environment with its cells moved to the ``modal`` backend on ``sandbox_image``, which carries the
-    student image's numpy and scipy so a cell prints what it prints in a student rollout. The one sandbox runs
-    ``int(cpu)`` cells at once. Raises unless the sandbox confines the cell."""
+    student image's numpy and scipy so a cell prints what it prints in a student rollout. ``sandbox_options`` (the
+    ``ModalSandbox`` keywords) override one CPU and 3 GiB, which run one cell at a time. Raises unless the sandbox
+    confines the cell."""
     config = protocol.environment.to_env_config()
     config.pop("allow_unisolated_sandbox", None)
     config["sandbox_backend"] = "modal"
-    config["sandbox_options"] = {"image": sandbox_image, "app_name": app_name, "cpu": cpu, "memory_mb": memory_mb}
+    config["sandbox_options"] = {
+        "image": sandbox_image,
+        "app_name": app_name,
+        "cpu": 1.0,
+        "memory_mb": 3072,
+        **sandbox_options,
+    }
     env = build_environment(protocol.environment.environment_type, config)
     if not env.sandbox.isolated:
         raise RuntimeError(
