@@ -68,6 +68,33 @@ def test_an_image_part_renders_the_hub_placeholder_ahead_of_its_text(vision, spe
     assert ours.count(PLACEHOLDER) == 1
 
 
+IMAGE_CONVERSATION = [
+    CONVERSATION[0],
+    {"role": "user", "content": [IMAGE_PARTS["engine"], {"type": "text", "text": "Describe the film."}]},
+    {"role": "assistant", "content": "A chest film.", "reasoning_content": "Look at the lungs."},
+    {"role": "user", "content": [{"type": "text", "text": "Any effusion?"}, IMAGE_PARTS["image_url"]]},
+]
+
+
+@pytest.mark.parametrize("enable_thinking", [None, True, False], ids=lambda v: f"enable_thinking={v}")
+@pytest.mark.parametrize("cut", [2, len(IMAGE_CONVERSATION)])
+@pytest.mark.parametrize("effort", [None, "low"], ids=lambda v: f"effort={v}")
+def test_an_image_conversation_renders_as_the_native_template_does(vision, enable_thinking, cut, effort):
+    """The engine's prompt ids for an image turn match an HF render under the native template, so the vision file
+    renders that conversation token for token as native does; an effort level adds only its line to the system turn."""
+    native = (TEMPLATES / "qwen3.5-native.jinja").read_text()
+    thinking = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
+    native_messages = [dict(message) for message in IMAGE_CONVERSATION[:cut]]
+    if effort:
+        line = "Reasoning effort: low. Keep your reasoning short: take the most direct approach and act on it."
+        native_messages[0]["content"] += "\n\n" + line
+    ours = render_template(
+        vision, IMAGE_CONVERSATION[:cut], add_generation_prompt=True, reasoning_effort=effort, **thinking
+    )
+    assert ours == render_template(native, native_messages, add_generation_prompt=True, **thinking)
+    assert ours.count(PLACEHOLDER) == cut // 2
+
+
 def test_two_images_render_two_placeholders_in_order(vision):
     turn = {
         "role": "user",
