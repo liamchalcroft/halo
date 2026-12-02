@@ -464,6 +464,10 @@ class _PolicyApi:
             elif path == "/api/policy/create":
                 if body["name"] == self.fail_create_of:
                     response = httpx2.Response(500, json={"error": "create failed"})
+                elif body.get("event_selector_list") and body.get("content_type"):
+                    response = httpx2.Response(
+                        400, json={"error": "Conflicting event_selector_list and legacy targeting"}
+                    )
                 else:
                     policy_id = f"new_{len(self.policies)}"
                     self.policies[policy_id] = {
