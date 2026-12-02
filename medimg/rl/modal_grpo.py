@@ -9,7 +9,8 @@ config's sandbox backend runs one cell, so a sandbox that cannot start fails the
 
 The run directory lands on Volume halo-runs at /runs/<run_name>: config.yaml (the config with report_to and run_name
 set, which takes no CLI override), trainer.log, vllm.log, result.json and output/. The model is the config's model_name_or_path unless --model names another; wandb logs when the Modal secret
-wandb-secret exists (project halo-brain-localiser) unless --no-wandb:
+wandb-secret exists (project halo-brain-localiser) unless --no-wandb. --secrets adds Modal secrets to the trainer's
+environment only (a whitecircle reward term's WHITECIRCLE_API_KEY); tool cells run in a Modal Sandbox that holds none:
     modal run medimg/rl/modal_grpo.py \
         --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-regate.yaml --steps 20 \
         --run-name regate-qwen3.5-4b-brain-localiser-20st --timeout-min 70
@@ -320,18 +321,20 @@ def main(
     max_model_len: int = 12288,
     chat_template: str = CHAT_TEMPLATE,
     extra_env: str = "",
+    secrets: str = "",
     no_wandb: bool = False,
 ):
     if gpus < 2:
         raise SystemExit("--gpus must be at least 2: the last GPU serves rollouts, the rest train")
     env = dict(kv.split("=", 1) for kv in extra_env.split(",") if kv)
-    secrets = [modal.Secret.from_name("hf-token")]
+    names = ["hf-token", *(name for name in secrets.split(",") if name)]
     wandb = not no_wandb and "wandb-secret" in {s.name for s in modal.Secret.objects.list()}
     if wandb:
-        secrets.append(modal.Secret.from_name("wandb-secret"))
+        names.append("wandb-secret")
         env = {"WANDB_PROJECT": WANDB_PROJECT, "WANDB_NAME": run_name, **env}
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    fn = train.with_options(gpu=f"{gpu}:{gpus}", timeout=timeout_min * 60, secrets=secrets)
+    secret_objects = [modal.Secret.from_name(name) for name in names]
+    fn = train.with_options(gpu=f"{gpu}:{gpus}", timeout=timeout_min * 60, secrets=secret_objects)
     result = fn.remote(
         run_name, model, config, steps, gpus, entry, overrides, vllm_args, max_model_len, chat_template, env, wandb
     )

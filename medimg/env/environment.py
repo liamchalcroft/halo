@@ -8,6 +8,7 @@ import base64
 import io
 import logging
 import os
+import time
 from typing import Any
 
 import numpy as np
@@ -215,6 +216,14 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         for name, value in trajectory.info.get("localiser_metrics", {}).items():
             metrics[SOLVE_RATE_KEY if name == "solve_rate" else f"outcome/{name}"] = value
         return metrics
+
+    async def settle_async(self, episode_ids: list[int]) -> None:
+        """Logs the seconds each episode waited for its external reward terms as ``outcome/settle_seconds``."""
+        start = time.monotonic()
+        await super().settle_async(episode_ids)
+        seconds = time.monotonic() - start
+        for trajectory in self._episodes(episode_ids):
+            trajectory.info["localiser_metrics"]["settle_seconds"] = seconds
 
     def close(self) -> None:
         for session in self._sessions.values():

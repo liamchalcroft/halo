@@ -1,6 +1,7 @@
 """The brain_localiser environment through Halo's protocol. Needs the Halo image and Linux (the local sandbox backend):
 ``whitehalo shell -- python -m pytest medimg/tests/test_environment.py -q`` from the repository root."""
 
+import asyncio
 import base64
 import io
 import json
@@ -17,6 +18,7 @@ from PIL import Image
 
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.episodes.episode_keys import SOLVE_RATE_KEY, TASK_IMAGES_KEY
+from halo.environments.episodes.episode_scoring import EpisodeScoringMixin
 from halo.environments.registry import build_environment
 from medimg.env import environment, tools
 from medimg.env.environment import BrainLocaliserEnvironment, decode_slice
@@ -258,3 +260,15 @@ def test_only_the_turn_before_the_cap_carries_the_last_turn_notice(env):
     second = env.step(ids, [""], [tool_turn(cell)])[0]
     assert second.trajectory.messages[-1].content.endswith(environment.LAST_TURN_NOTICE)
     assert not second.done
+
+
+def test_settlement_time_is_logged_per_episode(env, monkeypatch):
+    async def slow_settle(self, episode_ids):
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(EpisodeScoringMixin, "settle_async", slow_settle)
+    episode_id, step = run_episode(
+        env, [("", tool_turn("print(crop_stats(140, 190, 190, 240))")), (answer([LESION]), {})]
+    )
+    asyncio.run(env.settle_async([episode_id]))
+    assert env.rollout_metrics(step.trajectory)["outcome/settle_seconds"] >= 0.05
