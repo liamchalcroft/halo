@@ -27,6 +27,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import tomllib
 
 from medimg.rl.colocated import (
@@ -65,6 +66,8 @@ VLLM_PATHS = (
 # so result.json and the run directory still reach the volume.
 PULL_ALLOWANCE_S = 10 * 60
 UPLOAD_ALLOWANCE_S = 15 * 60
+# Modal rate-limits volume listings per workspace; a directory of thousands of slices lists in many calls.
+VOLUME_GET_ATTEMPTS = 6
 
 
 # ---- In the job ----
@@ -97,7 +100,16 @@ def _install_vllm_env() -> None:
 def _modal_get(volume: str, remote: str, local: pathlib.Path) -> None:
     """Download volume path ``remote`` to ``local``; a directory lands at ``local`` whole."""
     local.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["modal", "volume", "get", volume, remote, str(local.parent)], check=True)
+    for attempt in range(VOLUME_GET_ATTEMPTS):
+        result = subprocess.run(
+            ["modal", "volume", "get", "--force", volume, remote, str(local.parent)], capture_output=True, text=True
+        )
+        if result.returncode == 0:
+            break
+        if "rate limit" not in result.stderr.lower() or attempt == VOLUME_GET_ATTEMPTS - 1:
+            raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+        logger.warning("modal volume get %s %s hit the rate limit; retrying in %ds", volume, remote, 15 * 2**attempt)
+        time.sleep(15 * 2**attempt)
     if not local.exists():
         raise FileNotFoundError(f"modal volume get {volume} {remote} wrote nothing at {local}")
 
@@ -118,8 +130,8 @@ def _fetch_inputs(cfg: dict, model: str) -> None:
                 for image in [images] if isinstance(images, str) else images:
                     if image.startswith("/data/"):
                         image_dirs.add(str(pathlib.PurePosixPath(image).parent))
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        list(pool.map(lambda d: _modal_get(DATA_VOLUME, d.removeprefix("/data"), pathlib.Path(d)), sorted(image_dirs)))
+    for directory in sorted(image_dirs):
+        _modal_get(DATA_VOLUME, directory.removeprefix("/data"), pathlib.Path(directory))
     logger.info("fetched %s and %d image directories", ", ".join(on_runs), len(image_dirs))
 
 
