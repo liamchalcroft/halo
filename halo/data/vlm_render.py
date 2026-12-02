@@ -1,5 +1,5 @@
-"""VLM render primitives: the chat render, the processor call, the over-length refusal, image decoding and
-the placeholder token ids, shared by every VLM path so a runtime batch and an offline bake tokenize alike."""
+"""VLM render primitives: the chat render, the processor call, the over-length refusal, image decoding and grid-image
+encoding, and the placeholder token ids, shared by every VLM path so a runtime batch and an offline bake tokenize alike."""
 
 import base64
 import dataclasses
@@ -9,6 +9,7 @@ from typing import Any, get_type_hints
 
 from datasets import Features, Sequence, Value
 from PIL import Image
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 
 from halo.data.chat_render import has_open_final_assistant_turn, render_chat_template, resolve_final_turn_closer
 from halo.data.conversation import (
@@ -157,6 +158,30 @@ def decode_image(image_data) -> Image.Image:
         raise ValueError(f"Unsupported image format: {type(image_data)}")
 
     return image
+
+
+def encode_grid_image(image_data, image_processor) -> str:
+    """``image_data`` as a PNG data URI at the size ``image_processor``'s smart resize gives it (a multiple of
+    ``patch_size * merge_size`` within its pixel bounds), so an engine and a trainer running that processor on the URI
+    resize nothing and read one patch grid. Raises on a processor that resizes no such way."""
+    if getattr(image_processor, "merge_size", None) is None:
+        raise ValueError(
+            f"{type(image_processor).__name__} has no merge_size: grid images need a smart-resize image processor "
+            "(the Qwen-VL family's)."
+        )
+    image = decode_image(image_data).convert("RGB")
+    height, width = smart_resize(
+        image.height,
+        image.width,
+        factor=image_processor.patch_size * image_processor.merge_size,
+        min_pixels=image_processor.size.shortest_edge,
+        max_pixels=image_processor.size.longest_edge,
+    )
+    if (width, height) != image.size:
+        image = image.resize((width, height), Image.Resampling.BICUBIC)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
 def _decode_chat_format_source(key: str, source: str) -> Image.Image:

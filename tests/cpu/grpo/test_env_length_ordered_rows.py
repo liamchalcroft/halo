@@ -408,7 +408,7 @@ def test_the_batch_build_reads_bitwise_the_same_ratio_masks_and_advantages_dealt
     for deal in (False, True):
         host = batch_host(rows, torch.zeros(1), training=True, is_correction=True)
         host._get_per_token_logps_and_entropies = rowwise_scores
-        host._compute_ref_logps = lambda ids, mask, keep, order, plan=None: reference_orders.append(order)
+        host._compute_ref_logps = lambda ids, mask, keep, order, plan=None, vision=None: reference_orders.append(order)
         host._orders_rows_by_length = deal
         results[deal] = build(host, episodes)
     built, dealt = forwarded

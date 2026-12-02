@@ -9,6 +9,7 @@ from typing import NamedTuple
 import torch
 
 from halo.data.chat_render import resolve_template_conversation
+from halo.data.vlm_render import decode_image
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
 from halo.environments.episodes.episode_keys import (
     CONTEXT_OVERFLOW_KEY,
@@ -39,7 +40,8 @@ TurnRouting = tuple[torch.Tensor, int | None]
 
 class TurnRow(NamedTuple):
     """One training row; ``negative_only`` tags an untrainable turn's row, kept in the loss only under a negative
-    advantage so the turn takes the failure signal and is never rewarded."""
+    advantage so the turn takes the failure signal and is never rewarded. An image row carries its task images' pixels
+    and patch grid, whose placeholders its prompt ids hold."""
 
     prompt_ids: torch.Tensor
     completion_ids: torch.Tensor
@@ -48,6 +50,39 @@ class TurnRow(NamedTuple):
     turn_routing: TurnRouting | None
     negative_only: bool = False
     candidates: CandidateLogprobs | None = None
+    pixel_values: torch.Tensor | None = None
+    image_grid_thw: torch.Tensor | None = None
+
+
+class TaskVision(NamedTuple):
+    """An episode's task images as its rows train them, and the image-token run each one expands to, in order."""
+
+    pixel_values: torch.Tensor
+    image_grid_thw: torch.Tensor
+    placeholder_runs: list[int]
+
+
+def image_token_runs(ids: Sequence[int], image_token_id: int) -> list[int]:
+    """The lengths of the consecutive runs of ``image_token_id`` in ``ids``, in order."""
+    runs: list[int] = []
+    length = 0
+    for token in ids:
+        if token == image_token_id:
+            length += 1
+        elif length:
+            runs.append(length)
+            length = 0
+    if length:
+        runs.append(length)
+    return runs
+
+
+def build_task_vision(processor, images: Sequence[str]) -> TaskVision:
+    """``images`` (data URIs) through ``processor``'s image processor, as the engine's copy of it reads them."""
+    encoded = processor.image_processor(images=[decode_image(image) for image in images], return_tensors="pt")
+    grid = encoded["image_grid_thw"]
+    runs = (grid.prod(dim=-1) // processor.image_processor.merge_size**2).tolist()
+    return TaskVision(encoded["pixel_values"], grid, runs)
 
 
 def single_trajectory_row(tokenized: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> list[TurnRow]:
@@ -155,11 +190,16 @@ class TrajectoryTokenizeMixin:
                 else "SGLang needs no server flag for this — the ids are requested per call, so a "
                 "rollout that returned none usually means the engine errored or was killed mid-turn."
             )
-            if self._rollout_env.rewrites_history_in_view:
+            if self._rollout_env.rewrites_history_in_view or self._vision_processor is not None:
+                why = (
+                    "it shows images, whose placeholders only the engine's ids hold"
+                    if self._vision_processor is not None
+                    else "the environment's view rewrites earlier turns"
+                )
                 self._invalidate_unrenderable_episode(
                     result,
-                    "a turn came back without sampled token ids, and the environment's view rewrites earlier turns, "
-                    f"so no render of the whole trajectory matches what the engine saw. {remedy}",
+                    f"a turn came back without sampled token ids, and {why}, so no render of the whole trajectory "
+                    f"matches what the engine saw. {remedy}",
                 )
                 return single_trajectory_row(self._masked_trajectory_tensors())
             warn_once(
@@ -173,6 +213,7 @@ class TrajectoryTokenizeMixin:
             return single_trajectory_row(self._tokenize_trajectory(result))
 
         template_kwargs = self._template_kwargs(traj)
+        vision = None if self._vision_processor is None else self._task_vision(traj)
         rows: list[TurnRow] = []
         for idx, m in enumerate(messages):
             # A zero-token turn has nothing to train: its render would weight scaffolding the engine never emitted.
@@ -181,6 +222,15 @@ class TrajectoryTokenizeMixin:
             # Engine prompt ids first: a client re-render drifts on effort steering, tool schemas and channels.
             if m.prompt_token_ids:
                 prompt_ids = list(m.prompt_token_ids)
+            elif vision is not None:
+                if m.untrainable:
+                    continue
+                self._invalidate_unrenderable_episode(
+                    result,
+                    "an image turn came back without the engine's prompt ids, and a render holds no image "
+                    "placeholders the engine expanded",
+                )
+                return single_trajectory_row(self._masked_trajectory_tensors())
             else:
                 # A template that rejects this prefix fails on one rank only: the episode is dropped, never raised.
                 try:
@@ -204,8 +254,34 @@ class TrajectoryTokenizeMixin:
                 len(m.token_ids),
                 "a template re-render drift",
             ):
-                rows.append(self._sampled_turn_row(m, prompt_ids))
+                row = self._sampled_turn_row(m, prompt_ids)
+                rows.append(row if vision is None else self._with_task_vision(result, row, vision))
         return rows or single_trajectory_row(self._masked_trajectory_tensors())
+
+    def _task_vision(self, trajectory) -> TaskVision:
+        """Built once per trajectory: every turn's prompt opens on the first user turn's images."""
+        first_user = next(m for m in trajectory.messages if m.role == "user")
+        return build_task_vision(self._vision_processor, first_user.images)
+
+    def _with_task_vision(self, result: RolloutResult, row: TurnRow, vision: TaskVision) -> TurnRow:
+        """``row`` with the task's pixels, its prompt's placeholder runs held to the processor's grid. A prompt that
+        disagrees is recorded on the fence: engine and trainer resized or expanded the image differently, which every
+        row would repeat. A completion that sampled a placeholder drops the episode, as no pixels fill it."""
+        image_token_id = self._vision_processor.image_token_id
+        prompt_runs = image_token_runs(row.prompt_ids.tolist(), image_token_id)
+        if prompt_runs != vision.placeholder_runs:
+            self._batch_errors.record(
+                f"An image turn's engine prompt holds image-token runs {prompt_runs}, but the trainer's processor "
+                f"gives the task images {vision.placeholder_runs}: the server resized or expanded them differently. "
+                "Serve the checkpoint whose processor config the run loads, with no min_pixels/max_pixels beyond "
+                "the server's own bounds."
+            )
+        if bool((row.completion_ids == image_token_id).any()):
+            self._invalidate_unrenderable_episode(
+                result, "a turn sampled an image placeholder token, which no image fills in the training forward"
+            )
+            return single_trajectory_row(self._masked_trajectory_tensors())[0]
+        return row._replace(pixel_values=vision.pixel_values, image_grid_thw=vision.image_grid_thw)
 
     def _sampled_turn_row(self, message, prompt_ids: list[int]) -> TurnRow:
         """All ids trained, with sampling log-probs where the engine returned one per id and routing under

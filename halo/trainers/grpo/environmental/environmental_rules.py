@@ -418,3 +418,35 @@ def reject_unsupported_routing_replay(
             "off, beta=0). Enable the IS correction (or beta/num_iterations>1) or set "
             "routing_replay='none'."
         )
+
+
+def reject_unsupported_image_settings(env, async_config, parallelism_config, *, tower_frozen: bool) -> None:
+    """An image run trains each turn on the engine's own prompt ids, whose image placeholders the trainer fills with
+    pixels it computes from the same bytes, through a frozen tower, one row per backbone call of the plain layout."""
+    reasons = []
+    if not env.TAKES_IMAGES:
+        reasons.append(f"{type(env).__name__} (it does not declare TAKES_IMAGES)")
+    if async_config.rollout_backend != VLLM_BACKEND:
+        reasons.append(f"rollout_backend: {async_config.rollout_backend!r} (only vLLM's image path is verified)")
+    if not async_config.train_on_sampled_tokens:
+        reasons.append(
+            "train_on_sampled_tokens: false (an image row trains on the engine's prompt ids, never a render)"
+        )
+    if not tower_frozen:
+        reasons.append("a trained vision tower (set freeze_vision_tower: true)")
+    if async_config.packed_microbatch_tokens is not None:
+        reasons.append("packed_microbatch_tokens (a packed slot carries no pixels)")
+    if async_config.length_ordered_microbatches:
+        reasons.append("length_ordered_microbatches: true (the deal does not move a row's pixels)")
+    if async_config.routing_replay != "none":
+        reasons.append(f"routing_replay: {async_config.routing_replay!r}")
+    if async_config.isr_engine_reference:
+        reasons.append("isr_engine_reference (the engine re-score sends text-only prompts)")
+    axes = {
+        "tensor_parallel_size": parallelism_config.tp_size,
+        "expert_tensor_parallel_size": parallelism_config.expert_tp_size,
+        "context_parallel_size": parallelism_config.cp_size,
+    }
+    reasons += [f"{name}={size}" for name, size in axes.items() if size > 1]
+    if reasons:
+        raise ValueError(f"images_field (an image run) is not supported with: {'; '.join(reasons)}.")

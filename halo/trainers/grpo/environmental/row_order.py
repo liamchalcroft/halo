@@ -41,6 +41,8 @@ class LengthOrderedRowsMixin:
 
     def _length_order_blocker(self) -> str | None:
         args = self.args
+        if self._vision_processor is not None:
+            return "image rows carry pixels by patch, which the deal does not move with their rows"
         if self._misaligned_accumulation:
             return (
                 f"gradient_accumulation_steps ({args.gradient_accumulation_steps}) straddles a generation round, "

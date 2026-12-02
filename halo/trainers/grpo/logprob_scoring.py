@@ -2,13 +2,14 @@
 policy and the protected-token entropy mask."""
 
 import inspect
+import itertools
 import logging
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -515,6 +516,26 @@ def _tp_gathered_output_head(model) -> torch.nn.Module | None:
     return head if name is not None and plan_shards_param(f"{name}.weight", plan) else None
 
 
+# The image inputs of the patch-grid layout (Qwen-VL): pixels by patch, grids by image, the rest by row.
+_GRID_IMAGE_KEYS = frozenset({"pixel_values", "image_grid_thw", "num_images", "mm_token_type_ids"})
+
+
+def grid_image_rows(vision: dict[str, Any], start: int, end: int) -> dict[str, Any]:
+    """Rows ``[start, end)`` of a batch's patch-grid image inputs; only the row-aligned ones where those rows hold no
+    image, since a vision tower takes no empty batch."""
+    rows = {"mm_token_type_ids": vision["mm_token_type_ids"][start:end]} if "mm_token_type_ids" in vision else {}
+    num_images = vision["num_images"]
+    first, last = sum(num_images[:start]), sum(num_images[:end])
+    if first == last:
+        return rows
+    patches = [0, *itertools.accumulate(vision["image_grid_thw"].prod(dim=-1).tolist())]
+    return rows | {
+        "pixel_values": vision["pixel_values"][patches[first] : patches[last]],
+        "image_grid_thw": vision["image_grid_thw"][first:last],
+        "num_images": num_images[start:end],
+    }
+
+
 class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
     """TRL's full-logits scorer serves the gate off and multimodal inputs. Mixed in ahead of ``GRPOTrainer`` and behind
     ``ProtectedTokenEntropyMixin``, whose override reaches it through ``super()``."""
@@ -575,9 +596,14 @@ class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
                     f"batches carry images."
                 )
         if not chunked or is_multimodal:
+            vision = {key: value for key, value in kwargs.items() if value is not None}
             # TRL's own dispatch would send a use_liger_kernel run to its chunked head, which skips the
             # family's head transform and the EP capacity scope.
             with self._writable_logits(model), self._capturing_forward_logits(model, logits_to_keep):
+                if "num_images" in vision and vision.keys() <= _GRID_IMAGE_KEYS:
+                    return self._grid_image_logps(
+                        model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy, vision
+                    )
                 return self._full_logits_logps(
                     model,
                     input_ids,
@@ -591,6 +617,33 @@ class ChunkedGRPOLogprobsMixin(LogprobScoringMixin):
             model, input_ids, attention_mask, logits_to_keep, batch_size, compute_entropy
         )
         return logps, entropies, None
+
+    def _grid_image_logps(
+        self,
+        model,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        logits_to_keep: int,
+        batch_size: int,
+        compute_entropy: bool,
+        vision: dict[str, Any],
+    ) -> tuple[torch.Tensor, torch.Tensor | None, None]:
+        """TRL's full-logits scorer over ``batch_size`` rows at a time, each chunk handed its own images: TRL's slicing
+        would hand a chunk holding none an empty ``pixel_values``."""
+        logps, entropies = [], []
+        for start in range(0, input_ids.size(0), batch_size):
+            end = start + batch_size
+            chunk_logps, chunk_entropies, _ = self._full_logits_logps(
+                model,
+                input_ids[start:end],
+                attention_mask[start:end],
+                logits_to_keep,
+                compute_entropy=compute_entropy,
+                **grid_image_rows(vision, start, end),
+            )
+            logps.append(chunk_logps)
+            entropies.append(chunk_entropies)
+        return torch.cat(logps), torch.cat(entropies) if compute_entropy else None, None
 
     @property
     def _model_accepts_multimodal(self) -> bool:

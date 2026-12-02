@@ -8,13 +8,16 @@ from trl import GRPOTrainer
 from trl.extras.profiling import profiling_context
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
+from halo.data.vlm_render import encode_grid_image
 from halo.diagnostics.phase_timers import Phase
 from halo.environments.environment_base import EnvironmentBase
+from halo.environments.episodes.episode_keys import TASK_IMAGES_KEY
 from halo.environments.episodes.messages import task_prompt
 from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort, stable_reasoning_effort
 from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, resolve_rollout_stop_token_ids
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.introspection.module_tree import media_module_names
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -30,6 +33,7 @@ from halo.trainers.grpo.environmental.environmental_rules import (
     reject_straddling_train_groups,
     reject_unread_grpo_knobs,
     reject_unresolved_forced_closes,
+    reject_unsupported_image_settings,
     reject_unsupported_score_centering,
     reject_unverified_carried_reasoning,
     reject_vespo_loss,
@@ -102,9 +106,10 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     DistributedTrainerMixin,
     GRPOTrainer,
 ):
-    """Its environment is given as ``environment_config`` or ``environment_cls`` + ``environment_kwargs``."""
+    """Its environment is given as ``environment_config`` or ``environment_cls`` + ``environment_kwargs``; an image run
+    also takes the checkpoint's processor as ``vision_processor``, while ``processing_class`` stays the tokenizer."""
 
-    # The batches are built text-only: the build assembles a fixed set of text tensors.
+    # A text run's batches are built text-only; an image run's instance sets it.
     _SCORED_BATCHES_CARRY_IMAGES = False
 
     PP_REFUSAL = (
@@ -117,9 +122,12 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     _rollout_routing_replay = False
     _replay_row_spans = False
     _tool_call_watch: ToolCallParserWatch | None = None
+    _vision_processor = None
 
     def __init__(self, *args, **kwargs):
         self.async_config = kwargs.pop("async_config", None) or AsyncRolloutConfig()
+        self._vision_processor = kwargs.pop("vision_processor", None)
+        self._SCORED_BATCHES_CARRY_IMAGES = self._vision_processor is not None
         self._use_chunked_grpo_logprobs = self.async_config.use_chunked_grpo_logprobs
         self._log_phase_times = self.async_config.log_phase_times
         _, kwargs = self._begin_on_policy_init(args, kwargs)
@@ -146,6 +154,18 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         self._batch_errors = BatchBuildFence()
         # Fail at construction, not mid-training: the tokenize-time overflow check needs a real limit.
         self._context_limit()
+        if self._vision_processor is not None:
+            model = unwrap_framework_wrappers(self.model)
+            reject_unsupported_image_settings(
+                self._rollout_env,
+                self.async_config,
+                self.parallelism_config,
+                tower_frozen=not any(
+                    p.requires_grad
+                    for name in media_module_names(model)
+                    for p in model.get_submodule(name).parameters()
+                ),
+            )
         reject_straddling_train_groups(
             self.args.per_device_train_batch_size, self.args.steps_per_generation, self.num_generations
         )
@@ -313,10 +333,28 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
                 prompt_text = ""
             prompts.append(prompt_text)
             ctx = {k: v for k, v in inp.items() if k != "prompt"}
+            if self._vision_processor is not None:
+                self._stamp_task_image(ctx)
             contexts.append(ctx if ctx else None)
         if self._group_random_effort:
             self._stamp_group_efforts(prompts, contexts)
         return prompts, contexts
+
+    def _stamp_task_image(self, ctx: dict) -> None:
+        """The row's one image as the grid-sized PNG data URI the episode shows; any other count, or an image that does
+        not decode, is recorded for the caller's fence."""
+        images = ctx.get(TASK_IMAGES_KEY)
+        images = list(images) if isinstance(images, (list, tuple)) else [] if images is None else [images]
+        ctx[TASK_IMAGES_KEY] = ()
+        if len(images) != 1:
+            self._batch_errors.record(
+                f"Environmental GRPO image row: {len(images)} images where an image run takes exactly one per row."
+            )
+            return
+        try:
+            ctx[TASK_IMAGES_KEY] = (encode_grid_image(images[0], self._vision_processor.image_processor),)
+        except (OSError, ValueError) as exc:
+            self._batch_errors.record(f"Environmental GRPO image row: the image does not decode ({exc}).")
 
     def _stamp_group_efforts(self, prompts: list[str], contexts: list[dict | None]) -> None:
         """One draw per generation group, since a per-episode draw would enter the advantage, which compares siblings
