@@ -105,6 +105,7 @@ FORBIDDEN_ATTRIBUTES = frozenset(
         "import_module",
         "exit",
         "abort",
+        "mro",
     }
 )
 # The whole of numpy a cell sees (``np``, and ``import numpy``): pure array, math and statistics functions, constants
@@ -603,6 +604,17 @@ def find_forbidden_construct(code: str) -> str | None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Match):
             return "match statements are not available in this tool"
+        if isinstance(node, ast.ClassDef):
+            return "class definitions are not available in this tool"
+        defined = None
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            defined = node.name
+        elif isinstance(node, ast.arg | ast.keyword):
+            defined = node.arg
+        elif isinstance(node, ast.alias):
+            defined = node.asname
+        if defined and (defined.startswith("_") or defined in FORBIDDEN_NAMES):
+            return f"the name {defined!r} is not available in this tool"
         if isinstance(node, ast.Name) and (node.id in FORBIDDEN_NAMES or node.id.startswith("__")):
             return f"the name {node.id!r} is not available in this tool"
         if isinstance(node, ast.Attribute) and (node.attr.startswith("_") or node.attr in FORBIDDEN_ATTRIBUTES):
@@ -785,7 +797,7 @@ def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
 
 def build_namespace(pixels: np.ndarray, frame: dict, record: Record) -> dict:
     allowed = {k: v for k, v in vars(builtins).items() if k not in FORBIDDEN_NAMES and not k.startswith("_")}
-    allowed.update({"__import__": _guarded_import, "__build_class__": builtins.__build_class__, "__name__": "cell"})
+    allowed.update({"__import__": _guarded_import, "__name__": "cell"})
     return {
         "__builtins__": allowed,
         "__name__": "cell",

@@ -163,6 +163,13 @@ def test_guard_admits_ordinary_analysis(code):
         "np.memmap",
         "np.fromfile('x')",
         "img.base.os",
+        "class A:\n    pass",
+        "def __getattr__(name):\n    return name",
+        "def f(__x):\n    return __x",
+        "f = lambda _q: _q",
+        "print(dict(__class__=1))",
+        "import numpy as _np",
+        "print(int.mro())",
     ],
 )
 def test_guard_refuses_escapes(code):
