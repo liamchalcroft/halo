@@ -15,6 +15,7 @@ from medimg.warmstart.teacher import (
     Price,
     SpendCap,
     TeacherRequestError,
+    TokenFactoryTeacher,
 )
 
 
@@ -132,9 +133,7 @@ def record(
         "truncated": False,
         "reward": outcome,
         "info": {"errored_turns": [], "guard_refusals": 0, "localiser_metrics": {"r_out": outcome}},
-        "turns": [
-            {"visible_tokens": visible, "reasoning_summary_chars": summary, "usage": {"completion_tokens": visible}}
-        ]
+        "turns": [{"visible_tokens": visible, "reasoning_chars": summary, "usage": {"completion_tokens": visible}}]
         * 2,
         "visible_tokens": 2 * visible,
         "cost_usd": 0.01,
@@ -233,7 +232,23 @@ def test_empty_think_mode_drops_the_summary_and_its_length_charge():
         max_turn_tokens=2048, max_think_tokens=1024, max_episode_tokens=6144, count_think=False
     )
     assert selection.rejection_reasons(record(summary=4200), uncharged) == []
-    assert set(export.THINK_MODES) == {"summary", "empty"}
+    assert set(export.THINK_MODES) == {"summary", "raw", "empty"}
+
+
+def test_raw_think_mode_keeps_the_reasoning_verbatim_and_records_its_provenance():
+    raw = record() | {"backend": "tokenfactory", "sampling": {"temperature": 0.6, "top_p": 0.95}}
+    assert export.sft_row(raw, "raw")["prompt"][2]["reasoning_content"] == "Check the bright region."
+    meta = export.sft_meta(raw | {"run_id": "tf"}, "raw")
+    assert meta["backend"] == "tokenfactory" and meta["sampling"] == {"temperature": 0.6, "top_p": 0.95}
+    assert "raw reasoning" in meta["think"] and "not a summary" in meta["think"]
+
+
+def test_records_from_before_raw_reasoning_are_charged_their_summary_length():
+    old = record()
+    old["turns"] = [{**turn, "reasoning_summary_chars": 4200} for turn in old["turns"]]
+    for turn in old["turns"]:
+        del turn["reasoning_chars"]
+    assert "over_length" in selection.rejection_reasons(old, CRITERIA)
 
 
 def test_spend_cap_waits_for_in_flight_requests_and_never_overshoots():
@@ -271,7 +286,7 @@ def test_resolve_model_prefers_the_strongest_listed_and_refuses_unpriced():
     assert teacher.resolve_model(["gpt-5.4"], "gpt-5.4") == "gpt-5.4"
     with pytest.raises(ValueError, match="not in this key"):
         teacher.resolve_model(["gpt-5.4"], "gpt-6.2-astra")
-    with pytest.raises(ValueError, match="no entry in PRICES"):
+    with pytest.raises(ValueError, match="no price entry"):
         teacher.resolve_model(["gpt-4o"], "gpt-4o")
 
 
@@ -558,3 +573,170 @@ def test_stats_tell_runs_apart():
     first, second = record() | {"run_id": "ws-1"}, record() | {"run_id": "top-up"}
     stats = selection.selection_stats([first, second], [[], []], [second], {"s/l/single/skull": 2})
     assert stats["strata"]["s/l/single/skull"]["kept"] == 1 and stats["kept"] == 1
+
+
+def test_a_lesion_free_share_overrides_the_natural_one():
+    sample = sampling.stratified_sample(rows(), 40, power=0.5, seed=0, lesion_free_share=0.2)
+    assert sum(not r["box_count"] for r in sample) == 8 and len(sample) == 40
+
+
+def contradiction_record(
+    reasoning: str, final: str, output: str = "{'box': [150, 90, 180, 120], 'mean': 0.6234, 'z_vs_head': 2.3127}"
+) -> dict:
+    episode = record(final=final, output=output)
+    episode["messages"][2]["reasoning_content"] = "Measure the bright region first."
+    episode["messages"][4]["reasoning_content"] = reasoning
+    return episode
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "final"),
+    [
+        ("The crop has z_vs_head 2.31 and mean 0.623.", answer([[150, 90, 180, 120]])),
+        ("z is about 2.3, mean 0.62 (truncated).", answer([[150, 90, 180, 120]])),
+        ("A z of 2 would be enough.", answer([[150, 90, 180, 120]])),
+        ("The area at 114,213 may be bone.", answer([[150, 90, 180, 120]])),
+        ("The tool returned box [150, 90, 180, 120]; I tighten it to [152, 92, 178, 118].", answer([[1, 2, 3, 4]])),
+        ("I will propose [140, 80, 190, 130] around it.", answer([[140, 80, 190, 130]])),
+    ],
+)
+def test_quotes_that_match_the_tool_output_are_not_contradictions(reasoning, final):
+    episode = contradiction_record(reasoning, final)
+    assert selection.tool_contradictions(episode) == []
+    assert "tool_contradiction" not in selection.rejection_reasons(episode, CRITERIA)
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "final", "quantity"),
+    [
+        ("The crop's z-score of 3.41 stands out.", answer([[150, 90, 180, 120]]), "z"),
+        (
+            "Fine.",
+            "Mean intensity 0.71 inside the region.\n" + answer([[150, 90, 180, 120]]).partition("\n")[2],
+            "mean",
+        ),
+        ("crop_stats returned box [150, 95, 180, 125].", answer([[150, 90, 180, 120]]), "box"),
+    ],
+)
+def test_a_misquoted_tool_result_rejects_the_episode(reasoning, final, quantity):
+    episode = contradiction_record(reasoning, final)
+    found = selection.tool_contradictions(episode)
+    assert [entry["quantity"] for entry in found] == [quantity] and found[0]["turn"] == 1
+    assert "tool_contradiction" in selection.rejection_reasons(episode, CRITERIA)
+    stats = selection.selection_stats([episode], [selection.rejection_reasons(episode, CRITERIA)], [], {})
+    assert stats["tool_contradiction_rejections"] == 1
+
+
+def test_free_form_prints_and_unseen_quantities_are_read_permissively():
+    free = contradiction_record(
+        "The bright mean is 219.6 there.", answer([[1, 2, 3, 4]]), "gray min/max/mean: 0 255 219.6"
+    )
+    assert selection.tool_contradictions(free) == []
+    unseen = contradiction_record("Its median is 0.55.", answer([[1, 2, 3, 4]]))
+    assert selection.tool_contradictions(unseen) == []
+    early = contradiction_record("ok", answer([[1, 2, 3, 4]]))
+    early["messages"][2]["reasoning_content"] = "I expect a z of 9.99 here."
+    assert selection.tool_contradictions(early) == []
+
+
+def chat_response(message: dict, finish: str = "tool_calls", reasoning_tokens: int | None = 40):
+    calls = [
+        SimpleNamespace(id=c["id"], function=SimpleNamespace(name=c["name"], arguments=c["arguments"]))
+        for c in message.pop("tool_calls", [])
+    ]
+
+    class Message(SimpleNamespace):
+        model_extra = {key: value for key, value in message.items() if key in ("reasoning", "reasoning_content")}
+
+        def model_dump(self):
+            return dict(message)
+
+    usage = SimpleNamespace(
+        prompt_tokens=1000,
+        completion_tokens=300,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=reasoning_tokens),
+        model_extra={},
+    )
+    msg = Message(content=message.get("content"), tool_calls=calls or None, refusal=None)
+    return SimpleNamespace(
+        id="chat_1", model="m", choices=[SimpleNamespace(message=msg, finish_reason=finish)], usage=usage
+    )
+
+
+class FakeChat:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.completions = self
+
+    def create(self, **params):
+        self.requests.append(params)
+        return self.responses.pop(0)
+
+
+def tokenfactory_teacher(chat: FakeChat, model: str = "Qwen/Qwen3.8-27B") -> TokenFactoryTeacher:
+    return TokenFactoryTeacher(
+        SimpleNamespace(chat=chat), model, SpendCap(10.0), max_output_tokens=8000, reasoning_effort=None
+    )
+
+
+CALL = {"id": "c1", "name": "python", "arguments": '{"code": "print(1)"}'}
+
+
+def test_tokenfactory_teacher_sends_the_image_tools_and_card_sampling_and_keeps_raw_reasoning():
+    chat = FakeChat(chat_response({"reasoning_content": "Raw thought.", "content": "", "tool_calls": [CALL]}))
+    tools = [{"type": "function", "function": {"name": "python", "parameters": {}}}]
+    turn = tokenfactory_teacher(chat).respond([IMAGE_MESSAGE], tools, Attempt(0, seed=1, temperature=1.0))
+    sent = chat.requests[0]
+    assert sent["messages"] == [IMAGE_MESSAGE] and sent["tools"] == tools and sent["max_tokens"] == 8000
+    assert sent["temperature"] == 1.0 and sent["top_p"] == 0.95 and sent["presence_penalty"] == 0.0
+    assert sent["extra_body"] == {"top_k": 20, "min_p": 0.0, "chat_template_kwargs": {"enable_thinking": True}}
+    assert "reasoning_effort" not in sent
+    assert turn.reasoning == "Raw thought." and turn.tool_calls[0]["function"]["arguments"] == '{"code": "print(1)"}'
+    assert turn.response["reasoning_source"] == "reasoning_content" and turn.visible_tokens == 260
+    assert turn.cost_usd == pytest.approx((1000 * 0.45 + 300 * 3.0) / 1e6)
+    assert turn.request["images"] == [{"bytes": 300}] and turn.request["tools"] == ["python"]
+
+
+@pytest.mark.parametrize(
+    ("message", "reasoning", "text", "source"),
+    [
+        ({"reasoning": "DeepSeek thought.", "content": "Answer."}, "DeepSeek thought.", "Answer.", "reasoning"),
+        ({"content": "<think>Tagged thought.</think>\n\nAnswer."}, "Tagged thought.", "Answer.", "think_tags"),
+        ({"content": "Tagged thought.</think>Answer."}, "Tagged thought.", "Answer.", "think_tags"),
+        ({"content": "Answer."}, "", "Answer.", "none"),
+    ],
+)
+def test_each_reasoning_form_is_captured_verbatim(message, reasoning, text, source):
+    chat = FakeChat(chat_response(message, finish="stop"))
+    turn = tokenfactory_teacher(chat, "deepseek-ai/DeepSeek-V4.1-Flash-1017").respond(
+        [{"role": "user", "content": "x"}], [], Attempt(0, seed=1, temperature=1.0)
+    )
+    assert (turn.reasoning, turn.text, turn.response["reasoning_source"]) == (reasoning, text, source)
+    assert "extra_body" not in chat.requests[0] and chat.requests[0]["top_p"] == 1.0
+
+
+def test_reasoning_goes_back_as_reasoning_content_and_uncounted_reasoning_is_charged_by_length():
+    history = [
+        {"role": "user", "content": "x"},
+        {
+            "role": "assistant",
+            "content": "",
+            "thinking": "Earlier thought.",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "python", "arguments": "{}"}}],
+        },
+        {"role": "tool", "content": "o", "tool_call_id": "c1", "name": "python"},
+    ]
+    chat = FakeChat(chat_response({"reasoning_content": "x" * 400, "content": "done"}, "stop", reasoning_tokens=0))
+    turn = tokenfactory_teacher(chat, "zai-org/GLM-5.3-Flash").respond(history, [], Attempt(0, 1, 1.0))
+    assert chat.requests[0]["messages"][1]["reasoning_content"] == "Earlier thought."
+    assert "thinking" not in chat.requests[0]["messages"][1] and turn.request["reasoning_carried"] == 1
+    assert turn.usage["reasoning_tokens"] == 100 and turn.visible_tokens == 200
+
+
+def test_tokenfactory_models_resolve_only_when_priced():
+    priced = tuple(teacher.TOKEN_FACTORY_MODELS)
+    assert teacher.resolve_model(["zai-org/GLM-5.3-Flash"], "zai-org/GLM-5.3-Flash", priced) == "zai-org/GLM-5.3-Flash"
+    with pytest.raises(ValueError, match="no price entry"):
+        teacher.resolve_model(["other/model"], "other/model", priced)

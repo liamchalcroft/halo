@@ -58,13 +58,17 @@ def _pick(rows: list[dict], count: int, seed: int) -> list[dict]:
     return (first + rest)[:count]
 
 
-def stratified_sample(rows: list[dict], total: int, power: float = 0.5, seed: int = 0) -> list[dict]:
-    """``total`` rows: lesion-free ones at their share of ``rows`` and lesion ones split by :func:`allocate` within each
-    group. Returned stratum by stratum in round-robin order, so a run stopped early has touched every stratum."""
+def stratified_sample(
+    rows: list[dict], total: int, power: float = 0.5, seed: int = 0, lesion_free_share: float | None = None
+) -> list[dict]:
+    """``total`` rows: lesion-free ones at ``lesion_free_share`` of them (None: their share of ``rows``) and lesion ones
+    split by :func:`allocate` within each group. Returned stratum by stratum in round-robin order, so a run stopped
+    early has touched every stratum."""
     groups: dict[bool, dict[str, list[dict]]] = {False: defaultdict(list), True: defaultdict(list)}
     for row in rows:
         groups[bool(row["box_count"])][stratum_of(row)].append(row)
-    negatives = round(total * sum(len(v) for v in groups[False].values()) / len(rows))
+    share = sum(len(v) for v in groups[False].values()) / len(rows) if lesion_free_share is None else lesion_free_share
+    negatives = round(total * share)
     picked: dict[str, list[dict]] = {}
     for has_lesion, budget in ((False, negatives), (True, total - negatives)):
         strata = groups[has_lesion]

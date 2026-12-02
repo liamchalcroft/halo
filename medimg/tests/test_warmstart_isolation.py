@@ -21,7 +21,7 @@ CANARY = "sk-canary-0123456789abcdef"
 # Reads the environment of every process the sandbox can see, and tries the API host.
 PROBE = f"""
 import os, socket
-seen = [k for k, v in os.environ.items() if {CANARY!r} in v or k == "OPENAI_API_KEY"]
+seen = [k for k, v in os.environ.items() if {CANARY!r} in v or k in ("OPENAI_API_KEY", "NEBIUS_API_KEY")]
 for pid in os.listdir("/proc"):
     if pid.isdigit():
         try:
@@ -40,12 +40,12 @@ print("seen", seen, "network", network)
 
 @pytest.fixture(scope="module")
 def env():
-    os.environ["OPENAI_API_KEY"] = CANARY
+    os.environ["OPENAI_API_KEY"] = os.environ["NEBIUS_API_KEY"] = CANARY
     protocol = episodes.load_protocol(ROOT / STUDENT_CONFIG)
     built = episodes.build_isolated_environment(protocol, sandbox_image, SANDBOX_APP)
     yield protocol, built
     built.close()
-    del os.environ["OPENAI_API_KEY"]
+    del os.environ["OPENAI_API_KEY"], os.environ["NEBIUS_API_KEY"]
 
 
 def test_a_cell_process_sees_no_key_and_no_network(env):
@@ -81,7 +81,7 @@ def test_a_teacher_episode_runs_its_cells_in_the_sandbox(env, tmp_path):
     ] + ["Decide from the z-score."]
 
 
-class RefusingTeacher:
+class RefusingTeacher(FakeTeacher):
     model = "refusing"
 
     def respond(self, messages, tools, attempt):
@@ -98,3 +98,32 @@ def test_a_refused_first_turn_is_recorded_not_raised(env, tmp_path):
     )
     assert record["turns"] == [] and not record["completed"]
     assert record["teacher_error"] == {"param": "reasoning_effort"} and "BadRequestError" in record["error"]
+
+
+class CarryingTeacher(FakeTeacher):
+    """The scripted reader, asking for its earlier reasoning back and keeping every observation it was handed."""
+
+    carries_reasoning = True
+
+    def __init__(self):
+        self.seen = []
+
+    def respond(self, messages, tools, attempt):
+        self.seen.append(messages)
+        return super().respond(messages, tools, attempt)
+
+
+def test_a_carrying_teacher_reads_its_own_earlier_reasoning_on_each_turn(env, tmp_path):
+    protocol, built = env
+    path = tmp_path / "slice.png"
+    Image.fromarray(synthetic_brain(lesions=((150, 200, 190, 240),))).save(path)
+    row = {"prompt": "A T2 brain MRI slice.", "image": str(path), "boxes": [[150, 200, 40, 40]], "case_id": "carry"}
+    carrying = CarryingTeacher()
+    record = episodes.play_teacher_episode(built, protocol, carrying, row, Attempt(0, seed=0, temperature=1.0))
+    carried = [[m.get("reasoning_content") for m in seen if m["role"] == "assistant"] for seen in carrying.seen]
+    assert carried == [
+        [],
+        ["Compare the hemispheres and list the bright regions first."],
+        ["Compare the hemispheres and list the bright regions first.", "Measure the largest region."],
+    ]
+    assert record["backend"] == "fake" and record["reasoning_kind"] == "summary"

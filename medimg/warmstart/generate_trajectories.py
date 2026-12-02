@@ -7,11 +7,15 @@ then deterministic selection and the SFT-VLM export, all under halo-runs:/warmst
     modal run medimg/warmstart/generate_trajectories.py --run-id <top-up> --stage generate --images 60 --attempts 5 \
         --only-strata '*/s/*/*,*/*/multi/*,mslesseg/*/*/*' --exclude-images-from <earlier-run>
     modal run medimg/warmstart/generate_trajectories.py --run-id <merged> --stage select --from-runs <run>,<top-up>
+    modal run medimg/warmstart/generate_trajectories.py --run-id <id> --stage generate --backend tokenfactory \
+        --model zai-org/GLM-5.3-Flash --images 40 --attempts 1 --budget-usd 2 --reasoning-effort ''
+    modal run medimg/warmstart/generate_trajectories.py --run-id <id> --stage select --think raw
     modal run medimg/warmstart/generate_trajectories.py --stage test
 """
 
 import json
 import logging
+import os
 import subprocess
 import threading
 import traceback
@@ -34,7 +38,8 @@ DATASET = Path("/runs/datasets/brain_v3b_localiser_train.jsonl")
 MANIFEST = Path("/data/brain_v3b/manifest.jsonl")
 SLICES = "/data/brain_v3b/slices/"
 OUT = Path("/runs/warmstart")
-SECRET = "openai-halo"
+# The secret holding each backend's API key; only the generate function that calls the API mounts it.
+SECRETS = {"openai": "openai-halo", "tokenfactory": "nebius-tokenfactory"}
 SANDBOX_APP = "halo-warmstart-sandbox"
 TEMPERATURES = (1.0, 0.7, 1.0, 0.7)
 COMMIT_EVERY = 8
@@ -61,7 +66,17 @@ with image.imports():
     import openai
 
     from medimg.warmstart import episodes, export, sampling, selection
-    from medimg.warmstart.teacher import Attempt, FakeTeacher, OpenAITeacher, SpendCap, redact, resolve_model
+    from medimg.warmstart.teacher import (
+        TOKEN_FACTORY_MODELS,
+        TOKEN_FACTORY_URL,
+        Attempt,
+        FakeTeacher,
+        OpenAITeacher,
+        SpendCap,
+        TokenFactoryTeacher,
+        redact,
+        resolve_model,
+    )
 
 worker = {"image": image, "volumes": {"/data": data, "/runs": runs}, "cpu": 4.0, "memory": 8192}
 
@@ -114,18 +129,27 @@ def _failure_summary(record: dict) -> dict:
     }
 
 
-def _build_teacher(dry_run: bool, model: str, budget_usd: float, max_output_tokens: int, effort: str):
+def _build_teacher(backend: str, dry_run: bool, model: str, budget_usd: float, max_output_tokens: int, effort: str):
     if dry_run:
         return FakeTeacher()
-    client = openai.OpenAI(max_retries=0, timeout=600.0)
-    chosen = resolve_model([m.id for m in client.models.list()], model or None)
-    logger.info("teacher model %s, budget $%.2f", chosen, budget_usd)
-    return OpenAITeacher(client, chosen, SpendCap(budget_usd), max_output_tokens, effort or None)
+    if backend == "tokenfactory":
+        client = openai.OpenAI(
+            base_url=TOKEN_FACTORY_URL, api_key=os.environ["NEBIUS_API_KEY"], max_retries=0, timeout=600.0
+        )
+        chosen = resolve_model([m.id for m in client.models.list()], model or None, tuple(TOKEN_FACTORY_MODELS))
+        teacher = TokenFactoryTeacher(client, chosen, SpendCap(budget_usd), max_output_tokens, effort or None)
+    else:
+        client = openai.OpenAI(max_retries=0, timeout=600.0)
+        chosen = resolve_model([m.id for m in client.models.list()], model or None)
+        teacher = OpenAITeacher(client, chosen, SpendCap(budget_usd), max_output_tokens, effort or None)
+    logger.info("teacher %s on %s, budget $%.2f", chosen, backend, budget_usd)
+    return teacher
 
 
 @app.function(**worker, timeout=8 * 3600)
 def generate(
     run_id: str,
+    backend: str,
     dry_run: bool,
     images: int,
     attempts: int,
@@ -139,11 +163,14 @@ def generate(
     max_episodes: int,
     only_strata: list[str],
     exclude_images_from: list[str],
+    lesion_free_share: float,
 ) -> dict:
     """Teacher episodes, attempt by attempt over the sample, appended to raw.jsonl; episodes already there are skipped,
     so a stopped run resumes, and ``max_episodes`` (0: all) runs only the first ones still to do. The sample is drawn
     from the training rows whose stratum matches ``only_strata`` (shell patterns; none: all) and whose image no run in
-    ``exclude_images_from`` sampled. Stops starting episodes once the spend cap is reached. An episode that fails is
+    ``exclude_images_from`` sampled, lesion-free rows at ``lesion_free_share`` of it (negative: their share of the
+    pool). A teacher with fixed sampling (its model card's) runs every attempt at that temperature. Stops starting
+    episodes once the spend cap is reached. An episode that fails is
     written with its reason and never ends the run."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     for name in ("medimg", __name__):
@@ -156,10 +183,14 @@ def generate(
     pool = [row for row in _training_rows() if row["image"] not in used and sampling.in_strata(row, only_strata)]
     if len(pool) < images:
         raise ValueError(f"only {len(pool)} training rows match {only_strata} outside {exclude_images_from}")
-    sample = sampling.stratified_sample(pool, images, power=power, seed=seed)
-    teacher = _build_teacher(dry_run, model, budget_usd, max_output_tokens, reasoning_effort)
+    share = lesion_free_share if lesion_free_share >= 0 else None
+    sample = sampling.stratified_sample(pool, images, power=power, seed=seed, lesion_free_share=share)
+    teacher = _build_teacher(backend, dry_run, model, budget_usd, max_output_tokens, reasoning_effort)
     plan = {
         "model": teacher.model,
+        "backend": teacher.backend,
+        "reasoning_kind": teacher.reasoning_kind,
+        "sampling": teacher.sampling,
         "student_config": STUDENT_CONFIG,
         "params": {
             "images": images,
@@ -172,6 +203,7 @@ def generate(
             "max_episodes": max_episodes,
             "only_strata": only_strata,
             "exclude_images_from": exclude_images_from,
+            "lesion_free_share": lesion_free_share,
             "pool_rows": len(pool),
         },
         "sampled": dict(Counter(sampling.stratum_of(row) for row in sample)),
@@ -180,8 +212,16 @@ def generate(
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")
     raw_path = out / "raw.jsonl"
     done = {(r["image"], r["attempt"]) for r in _read_jsonl(raw_path)} if raw_path.exists() else set()
+    fixed_temperature = teacher.sampling.get("temperature")
     tasks = [
-        (row, Attempt(index, seed=seed * 1000 + index, temperature=TEMPERATURES[index % len(TEMPERATURES)]))
+        (
+            row,
+            Attempt(
+                index,
+                seed=seed * 1000 + index,
+                temperature=fixed_temperature or TEMPERATURES[index % len(TEMPERATURES)],
+            ),
+        )
         for index in range(attempts)
         for row in sample
         if (row["image"], index) not in done
@@ -203,7 +243,7 @@ def generate(
             logger.warning(
                 "episode %s attempt %d failed before its first turn:\n%s", row["case_id"], attempt.index, crash
             )
-            record = episodes.episode_record(row, protocol, attempt, teacher.model, crash=crash)
+            record = episodes.episode_record(row, protocol, attempt, teacher, crash=crash)
         return record | {"stratum": sampling.stratum_of(row), "box_count": row["box_count"]}
 
     written, outcomes, failures = 0, Counter(), []
@@ -239,6 +279,7 @@ def generate(
         runs.commit()
     return {
         "model": teacher.model,
+        "backend": teacher.backend,
         "episodes_written": written,
         "episodes_planned": len(tasks),
         "spent_usd": round(spend_cap.spent_usd, 4) if spend_cap else 0.0,
@@ -264,7 +305,7 @@ def select(
     together (each stratum's sampled count summed over the runs' plans), and lesion-free rows capped at
     ``lesion_free_fraction`` of the export. Writes sft.jsonl, sft_meta.jsonl (line-aligned), rejections.jsonl and
     stats.json under ``output_id``. ``think`` (one of ``export.THINK_MODES``) fills each assistant turn's think block with
-    the teacher's reasoning summary or leaves it empty."""
+    the teacher's reasoning (a summary or raw, which every record's teacher must have written) or leaves it empty."""
     runs.reload()
     out = OUT / output_id
     out.mkdir(parents=True, exist_ok=True)
@@ -275,19 +316,26 @@ def select(
         max_episode_tokens=protocol.max_episode_tokens,
         min_outcome=min_outcome,
         negative_min_outcome=negative_min_outcome,
-        count_think=think == "summary",
+        count_think=think != "empty",
     )
     plans = {run: _read_plan(run) for run in run_ids}
     sampled = Counter()
     for plan in plans.values():
         sampled.update(plan["sampled"])
     records = [record | {"run_id": run} for run in run_ids for record in _read_jsonl(OUT / run / "raw.jsonl")]
+    # Records written before the Token Factory backend are OpenAI ones, whose reasoning is a summary.
+    kinds = {record.get("reasoning_kind", "summary") for record in records}
+    if think != "empty" and kinds != {think}:
+        raise ValueError(
+            f"--think {think} writes {export.THINK_CONTENT[think]!r}, but these runs' teachers wrote {sorted(kinds)}; "
+            "select each kind on its own or pass --think empty"
+        )
     reasons = [selection.rejection_reasons(record, criteria) for record in records]
     accepted = [record for record, why in zip(records, reasons, strict=True) if not why]
     quota_kept = selection.apply_quotas(accepted, sampled, per_image_cap, stratum_cap_factor)
     kept = selection.cap_lesion_free(quota_kept, lesion_free_fraction)
     _write_jsonl(out / "sft.jsonl", [export.sft_row(record, think) for record in kept])
-    _write_jsonl(out / "sft_meta.jsonl", [export.sft_meta(record) for record in kept])
+    _write_jsonl(out / "sft_meta.jsonl", [export.sft_meta(record, think) for record in kept])
     _write_jsonl(
         out / "rejections.jsonl",
         [
@@ -297,6 +345,7 @@ def select(
                 "attempt": r["attempt"],
                 "stratum": r["stratum"],
                 "reasons": why,
+                "tool_contradictions": selection.tool_contradictions(r) if "tool_contradiction" in why else [],
             }
             for r, why in zip(records, reasons, strict=True)
             if why
@@ -304,7 +353,10 @@ def select(
     )
     stats = {
         "output_id": output_id,
-        "runs": {run: {"model": plan["model"], "params": plan["params"]} for run, plan in plans.items()},
+        "runs": {
+            run: {key: plan.get(key) for key in ("model", "backend", "reasoning_kind", "sampling", "params")}
+            for run, plan in plans.items()
+        },
         "criteria": asdict(criteria),
         "think_content": export.THINK_CONTENT[think],
         "per_image_cap": per_image_cap,
@@ -330,6 +382,7 @@ def test_in_image(paths: list[str]) -> int:
 def main(
     run_id: str = "",
     stage: str = "all",
+    backend: str = "openai",
     dry_run: bool = False,
     images: int = 128,
     attempts: int = 3,
@@ -350,11 +403,16 @@ def main(
     exclude_images_from: str = "",
     from_runs: str = "",
     lesion_free_fraction: float = 0.22,
+    lesion_free_share: float = -1.0,
 ) -> None:
     if stage not in STAGES:
         raise SystemExit(f"--stage must be one of {STAGES}")
-    if think not in ("summary", "empty"):
-        raise SystemExit("--think must be summary (the teacher's reasoning summary) or empty")
+    if backend not in SECRETS:
+        raise SystemExit(f"--backend must be one of {tuple(SECRETS)}")
+    if think not in ("summary", "raw", "empty"):
+        raise SystemExit(
+            "--think must be summary (OpenAI reasoning summaries), raw (Token Factory raw reasoning) or empty"
+        )
     if not 0 <= lesion_free_fraction < 1:
         raise SystemExit("--lesion-free-fraction must be in [0, 1)")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -370,9 +428,10 @@ def main(
     if not run_id:
         raise SystemExit("--run-id is required: outputs land under halo-runs:/warmstart/<run-id>/")
     if stage in ("all", "generate"):
-        runner = generate if dry_run else generate.with_options(secrets=[modal.Secret.from_name(SECRET)])
+        runner = generate if dry_run else generate.with_options(secrets=[modal.Secret.from_name(SECRETS[backend])])
         summary = runner.remote(
             run_id,
+            backend,
             dry_run,
             images,
             attempts,
@@ -386,6 +445,7 @@ def main(
             max_episodes,
             _split(only_strata),
             _split(exclude_images_from),
+            lesion_free_share,
         )
         logger.info(json.dumps(summary, indent=1, default=str))
     if stage in ("all", "select"):

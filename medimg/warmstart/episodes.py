@@ -115,17 +115,21 @@ def _recorded_messages(trajectory_messages: list, image_path: str) -> list[dict[
 
 
 def episode_record(
-    row: dict, protocol: StudentProtocol, attempt: Attempt, model: str, **fields: Any
+    row: dict, protocol: StudentProtocol, attempt: Attempt, teacher: Teacher, **fields: Any
 ) -> dict[str, Any]:
-    """A raw record with every key the selection reads; ``fields`` overrides the defaults of an episode that never
-    produced anything (a crash before the first turn)."""
+    """A raw record with every key the selection reads and the teacher's provenance (model, backend, what its
+    reasoning is, the sampling sent); ``fields`` overrides the defaults of an episode that never produced anything (a
+    crash before the first turn)."""
     return {
         "image": row[protocol.images_field],
         "case_id": row["case_id"],
         "attempt": attempt.index,
         "seed": attempt.seed,
         "temperature": attempt.temperature,
-        "model": model,
+        "model": teacher.model,
+        "backend": teacher.backend,
+        "reasoning_kind": teacher.reasoning_kind,
+        "sampling": teacher.sampling,
         "tools": [],
         "messages": [],
         "final_response": None,
@@ -150,10 +154,26 @@ def _turn_record(turn: TeacherTurn) -> dict[str, Any]:
         "usage": turn.usage,
         "visible_tokens": turn.visible_tokens,
         "cost_usd": turn.cost_usd,
-        "reasoning_summary_chars": len(turn.reasoning),
+        "reasoning_chars": len(turn.reasoning),
         "request": turn.request,
         "response": turn.response,
     }
+
+
+def with_reasoning(observation: list[dict[str, Any]], reasoning: list[str]) -> list[dict[str, Any]]:
+    """``observation`` with each assistant message carrying the reasoning of the teacher turn that wrote it, in order.
+    Raises when the counts differ, since a reasoning block would land on the wrong turn."""
+    assistants = [i for i, message in enumerate(observation) if message["role"] == "assistant"]
+    if len(assistants) != len(reasoning):
+        raise RuntimeError(
+            f"the observation holds {len(assistants)} assistant turns but the teacher wrote {len(reasoning)}; "
+            "carrying reasoning needs one assistant message per teacher turn"
+        )
+    out = list(observation)
+    for index, text in zip(assistants, reasoning, strict=True):
+        if text:
+            out[index] = {**out[index], "reasoning_content": text}
+    return out
 
 
 def play_teacher_episode(
@@ -188,18 +208,22 @@ def _play(
     started: float,
 ) -> dict[str, Any]:
     image = row[protocol.images_field]
-    turns, generated, error, teacher_error, crash = [], 0, None, None, None
+    turns, reasoning, generated, error, teacher_error, crash = [], [], 0, None, None, None
     try:
         for _ in range(env.max_turns):
             if step.done or generated >= protocol.max_episode_tokens:
                 break
+            observation = (
+                with_reasoning(step.observation, reasoning) if teacher.carries_reasoning else step.observation
+            )
             try:
-                turn = teacher.respond(step.observation, tools, attempt)
+                turn = teacher.respond(observation, tools, attempt)
             except (BudgetExhausted, TeacherRequestError) as exc:
                 error = describe_exception(exc)
                 teacher_error = getattr(exc, "details", None)
                 break
             turns.append(_turn_record(turn))
+            reasoning.append(turn.reasoning)
             generated += turn.visible_tokens
             generation = TurnGeneration(
                 text=turn.text,
@@ -225,7 +249,7 @@ def _play(
         row,
         protocol,
         attempt,
-        teacher.model,
+        teacher,
         tools=tools,
         messages=_recorded_messages(trajectory.messages, image),
         final_response=trajectory.info.get("final_response") if trajectory.info.get(COMPLETED_KEY) else None,

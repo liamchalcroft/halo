@@ -1,7 +1,7 @@
 """Which teacher trajectories become demonstrations: deterministic acceptance checks on each raw record (every cell ran,
 the answer parses, the environment's outcome clears its threshold, the final text quotes only numbers the tools or the
-prompt produced, the student's output budget holds), then per-image and per-stratum caps so easy strata cannot crowd out
-hard ones. Gold boxes never enter a demonstration: a trajectory is kept or dropped whole."""
+prompt produced, no reasoning or answer misquotes a tool result, the student's output budget holds), then per-image and
+per-stratum caps so easy strata cannot crowd out hard ones. A trajectory is kept or dropped whole, its text unedited."""
 
 import hashlib
 import json
@@ -15,6 +15,29 @@ from medimg.env import rewards
 
 _NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?%?(?![\w])")
 _JSON_BLOCK = re.compile(r"```json.*?```", re.DOTALL)
+_VALUE = r"(?:np\.\w+\()?(-?\d+(?:\.\d+)?)"
+# A labelled number a cell printed: a dict entry (``'z_vs_head': 2.31``) or a ``label: value`` / ``label = value`` line.
+_PRINTED = re.compile(r"['\"]?([A-Za-z][\w \-]*?)['\"]?\s*[:=]\s*" + _VALUE)
+# A tool quantity quoted in prose: its name, a few linking words, then the number (not a percentage or the first of a
+# coordinate pair, as in "area at 114,213").
+_QUOTED = re.compile(
+    r"(?i)\b(z[\s_-]?scores?|z_vs_head|z|mean[\s_]diff|mirror[\s_]mean|abs(?:olute)?[\s_]diff(?:erence)?"
+    r"|mean(?:\s+(?:intensity|brightness|value|signal))?|average(?:\s+intensity)?|median|std|standard deviation"
+    r"|correlation|area)\b[\s:=(]*(?:(?:of|is|was|were|at|around|about|approximately|roughly|only|just|~|≈|=)\s*)*"
+    r"(-?\d+(?:\.\d+)?)(?![\d.]*\s*(?:%|,\s*\d))"
+)
+_BOX = re.compile(r"\[\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\]")
+_CODE_BOX = re.compile(r"(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)")
+_SENTENCE_END = re.compile(r"(?<!\d)[.!?](?!\d)|\n")
+# Words that present a sentence's box as something a tool printed rather than the model's own proposal.
+_ATTRIBUTION = re.compile(
+    r"(?i)\b(tool|returned|printed|reported|output|crop_stats|threshold_regions|symmetry_diff|listed|gave|showed?|shows)\b"
+)
+# Quantities a helper prints as rounded floats: a quote of one is a quote only with its decimals.
+_FLOAT_QUANTITIES = frozenset(
+    {"z", "mean", "mean_diff", "abs_diff", "mirror_mean", "mean_display", "std", "median", "correlation"}
+)
+BOX_TOLERANCE_PX = 1
 # Characters per student token, to estimate a reasoning summary's length from its text.
 CHARS_PER_TOKEN = 4
 
@@ -23,8 +46,8 @@ CHARS_PER_TOKEN = 4
 class Criteria:
     """``min_outcome`` on lesion slices; ``negative_min_outcome`` on lesion-free ones, where 1 means an empty answer
     after both hemispheres were examined. The token limits are the student's per-turn, thinking and per-episode
-    budgets; ``count_think`` charges each turn's reasoning summary to them, as the export then writes it into the
-    turn's think block."""
+    budgets; ``count_think`` charges each turn's reasoning (summary or raw) to them, as the export then writes it into
+    the turn's think block."""
 
     max_turn_tokens: int
     max_think_tokens: int
@@ -71,6 +94,98 @@ def unsupported_numbers(final_text: str, sources: list[str]) -> list[str]:
     return [n for n in claims if not _quoted_value_matches(n, pool)]
 
 
+def _quantity(label: str) -> str | None:
+    """The helper quantity a printed or quoted label names, or None for any other label."""
+    words = set(re.findall(r"[a-z0-9]+", label.lower()))
+    differs, absolute = bool(words & {"diff", "difference"}), bool(words & {"abs", "absolute"})
+    if words & {"z", "zscore", "zscores"}:
+        return "z"
+    if "mean" in words and differs:
+        return "mean_diff"
+    if absolute and differs:
+        return "abs_diff"
+    if "mean" in words and "mirror" in words:
+        return "mirror_mean"
+    if "mean" in words and "display" in words:
+        return "mean_display"
+    if words & {"mean", "average"}:
+        return "mean"
+    for name in ("std", "median", "correlation", "area"):
+        if name in words or (name == "std" and "deviation" in words):
+            return name
+    return None
+
+
+def _read_printed(line: str, printed: dict[str, list[float]]) -> None:
+    """Adds the quantities ``line`` prints to ``printed``. A helper's dict pairs each number with its key; a free-form
+    line (``gray min/max/mean: 0 255 103.2``) cannot, so every number on it counts for each quantity it names."""
+    for label, value in _PRINTED.findall(line):
+        quantity = _quantity(label)
+        if quantity is not None:
+            printed[quantity].append(float(value))
+    if line.lstrip().startswith(("{", "[")):
+        return
+    numbers = [float(n.rstrip("%")) for n in _NUMBER.findall(line)]
+    for quantity in {_quantity(word) for word in re.findall(r"[A-Za-z][\w-]*", line)} - {None}:
+        printed[quantity].extend(numbers)
+
+
+def _quote_matches(quoted: str, printed: list[float]) -> bool:
+    """A quote rounds or truncates a printed value: within one unit of its last quoted decimal."""
+    decimals = len(quoted.partition(".")[2])
+    return any(abs(value - float(quoted)) < 10**-decimals + 1e-9 for value in printed)
+
+
+def _box_matches(box: tuple[int, ...], boxes: list[tuple[int, ...]]) -> bool:
+    return any(all(abs(a - b) <= BOX_TOLERANCE_PX for a, b in zip(box, other, strict=True)) for other in boxes)
+
+
+def _misquotes(text: str, printed: dict[str, list[float]], boxes: list[tuple[int, ...]]) -> list[dict[str, Any]]:
+    """The tool results ``text`` misquotes: a named quantity whose quoted value matches none the tools printed for it,
+    and a sentence presenting a box as tool output where no box it quotes is one the tools printed or a cell passed."""
+    found = []
+    for match in _QUOTED.finditer(text):
+        quantity, quoted = _quantity(match.group(1)), match.group(2)
+        if quantity is None or not printed.get(quantity):
+            continue
+        if quantity in _FLOAT_QUANTITIES and "." not in quoted:
+            continue
+        if not _quote_matches(quoted, printed[quantity]):
+            found.append({"quantity": quantity, "quoted": quoted, "printed": sorted(set(printed[quantity]))[:8]})
+    for sentence in _SENTENCE_END.split(text):
+        quoted_boxes = [tuple(map(int, b)) for b in _BOX.findall(sentence)]
+        attributed = boxes and quoted_boxes and _ATTRIBUTION.search(sentence)
+        if attributed and not any(_box_matches(box, boxes) for box in quoted_boxes):
+            found.append({"quantity": "box", "quoted": [list(b) for b in quoted_boxes], "sentence": sentence[:200]})
+    return found
+
+
+def tool_contradictions(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every place an assistant turn's reasoning or text (outside its answer block) states a tool result that
+    contradicts what the cells printed before it, read deterministically from labelled numbers and boxes; each entry
+    names the turn. A quantity the cells never printed under its name is not checked."""
+    printed: dict[str, list[float]] = defaultdict(list)
+    boxes: list[tuple[int, ...]] = []
+    found, turn = [], 0
+    for message in record["messages"]:
+        if message["role"] == "tool":
+            output = message["content"] or ""
+            for line in output.splitlines():
+                _read_printed(line, printed)
+            boxes.extend(tuple(map(int, b)) for b in _BOX.findall(output))
+            continue
+        if message["role"] != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            boxes.extend(
+                tuple(map(int, b)) for b in _CODE_BOX.findall(_cell_code(call["function"]["arguments"]) or "")
+            )
+        text = f"{message.get('reasoning_content') or ''}\n{_JSON_BLOCK.sub('', message.get('content') or '')}"
+        found.extend({"turn": turn, **entry} for entry in _misquotes(text.replace("\u2212", "-"), printed, boxes))
+        turn += 1
+    return found
+
+
 def rejection_reasons(record: dict[str, Any], criteria: Criteria) -> list[str]:
     """Every reason ``record`` fails the acceptance checks; empty when it passes."""
     reasons = []
@@ -103,8 +218,13 @@ def rejection_reasons(record: dict[str, Any], criteria: Criteria) -> list[str]:
         sources = [text for cell in cells for text in cell if text] + prompts
         if unsupported_numbers(record["final_response"], sources):
             reasons.append("unsupported_number")
+    if tool_contradictions(record):
+        reasons.append("tool_contradiction")
+    # Records written before raw reasoning existed name the length reasoning_summary_chars.
     think = [
-        math.ceil(turn.get("reasoning_summary_chars", 0) / CHARS_PER_TOKEN) if criteria.count_think else 0
+        math.ceil(turn.get("reasoning_chars", turn.get("reasoning_summary_chars", 0)) / CHARS_PER_TOKEN)
+        if criteria.count_think
+        else 0
         for turn in record["turns"]
     ]
     turn_tokens = [turn["visible_tokens"] + tokens for turn, tokens in zip(record["turns"], think, strict=True)]
@@ -187,6 +307,8 @@ def selection_stats(
         "kept_lesion_free": sum(not r["box_count"] for r in kept),
         "kept_mean_outcome": round(sum(outcomes) / len(outcomes), 4) if outcomes else None,
         "rejection_reasons": dict(Counter(reason for why in reasons for reason in why).most_common()),
+        "tool_contradiction_rejections": sum("tool_contradiction" in why for why in reasons),
+        "tool_contradiction_only_rejections": sum(why == ["tool_contradiction"] for why in reasons),
         "strata": {
             name: {"images_sampled": sampled.get(name, 0), **strata[name], "reasons": dict(reasons_by_stratum[name])}
             for name in sorted(strata)

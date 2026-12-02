@@ -1,18 +1,23 @@
-"""The teacher that plays the student's episodes: an OpenAI vision chat model behind a hard spend cap, or a scripted fake
+"""The teacher that plays the student's episodes behind a hard spend cap: an OpenAI vision model (Responses API, reasoning
+summaries), an open-weight thinking model on Nebius Token Factory (Chat Completions, its raw reasoning), or a scripted fake
 for dry runs. A teacher reads only the conversation the environment shows the student, never the row's gold boxes, and
 the API key never leaves the client (errors are redacted before they are logged or stored)."""
 
 import json
 import logging
+import math
 import random
 import re
 import threading
 import time
-from collections.abc import Sequence
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import openai
+
+from medimg.warmstart.selection import CHARS_PER_TOKEN
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +43,39 @@ PRICES = {
     "gpt-5.4": Price(2.50, 0.25, 15.00),
 }
 MODEL_PREFERENCE = tuple(PRICES)
+TOKEN_FACTORY_URL = "https://api.tokenfactory.nebius.com/v1/"
+
+
+@dataclass(frozen=True)
+class OpenWeightModel:
+    """A Token Factory model: its price, the thinking-mode sampling its model card recommends (keys the Chat
+    Completions API does not name go in ``extra_body``) and the chat-template switches that turn its reasoning on."""
+
+    price: Price
+    sampling: dict[str, float]
+    template_kwargs: dict[str, Any] = field(default_factory=dict)
+
+
+# Prices: the Token Factory catalogue, read 2026-12-02 (cached input billed as uncached, so the cap stays an upper
+# bound). Sampling: each model's Hugging Face card, thinking mode (vision settings where the card gives them).
+TOKEN_FACTORY_MODELS = {
+    "Qwen/Qwen3.8-27B": OpenWeightModel(
+        Price(0.45, 0.45, 3.00),
+        {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0},
+        {"enable_thinking": True},
+    ),
+    "moonshotai/Kimi-K3.1-Pro": OpenWeightModel(Price(2.00, 2.00, 10.00), {"temperature": 1.0, "top_p": 0.95}),
+    "zai-org/GLM-5.3-Flash": OpenWeightModel(Price(0.15, 0.15, 0.50), {"temperature": 1.0, "top_p": 0.95}),
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": OpenWeightModel(
+        Price(0.30, 0.30, 1.20), {"temperature": 1.0, "top_p": 1.0}
+    ),
+    "nvidia/Nemotron-3.5-Super-VL": OpenWeightModel(Price(0.30, 0.30, 0.90), {"temperature": 0.6, "top_p": 0.95}),
+}
+CHAT_SAMPLING_PARAMS = frozenset({"temperature", "top_p", "presence_penalty", "frequency_penalty"})
+# Where an open-weight model's raw reasoning comes back: a message field (the name differs by model) or think tags
+# left in the content.
+REASONING_FIELDS = ("reasoning_content", "reasoning")
+_THINK_BLOCK = re.compile(r"^\s*(?:<think>)?(.*?)</think>\s*", re.DOTALL)
 # A sampling parameter some reasoning models refuse: once a model refuses it, no later request to that model sends it,
 # and its attempts differ only by the model's own sampling.
 OPTIONAL_PARAMS = ("temperature",)
@@ -81,19 +119,19 @@ def find_unsupported_param(error: openai.BadRequestError) -> str | None:
     return param if param in OPTIONAL_PARAMS and unsupported else None
 
 
-def resolve_model(available: Sequence[str], requested: str | None) -> str:
-    """``requested`` when given, else the first of :data:`MODEL_PREFERENCE` the API lists. Raises when the chosen
-    model is not listed or has no price, since the spend cap could not be enforced."""
+def resolve_model(available: Sequence[str], requested: str | None, priced: Sequence[str] = MODEL_PREFERENCE) -> str:
+    """``requested`` when given, else the first of ``priced`` (strongest first) the API lists. Raises when the chosen
+    model is not listed or not in ``priced``, since the spend cap could not be enforced."""
     if requested is not None:
         if requested not in available:
             raise ValueError(f"model {requested!r} is not in this key's /v1/models list; pick one it lists")
         model = requested
     else:
-        model = next((m for m in MODEL_PREFERENCE if m in available), None)
+        model = next((m for m in priced if m in available), None)
         if model is None:
-            raise ValueError(f"none of {MODEL_PREFERENCE} is in this key's /v1/models list; pass --model")
-    if model not in PRICES:
-        raise ValueError(f"model {model!r} has no entry in PRICES, so the spend cap cannot be enforced; add its price")
+            raise ValueError(f"none of {tuple(priced)} is in this key's /v1/models list; pass --model")
+    if model not in priced:
+        raise ValueError(f"model {model!r} has no price entry, so the spend cap cannot be enforced; add its price")
     return model
 
 
@@ -148,8 +186,8 @@ class Attempt:
 
 @dataclass
 class TeacherTurn:
-    """``reasoning`` is the model's reasoning summary, not its raw reasoning. ``request`` and ``response`` describe the
-    call for the record: parameters sent, status, refusal."""
+    """``reasoning`` is what the teacher's ``reasoning_kind`` names: the model's reasoning summary or its raw reasoning.
+    ``request`` and ``response`` describe the call for the record: parameters sent, status, refusal."""
 
     text: str
     tool_calls: list[dict[str, Any]]
@@ -167,7 +205,14 @@ class TeacherTurn:
 
 
 class Teacher(Protocol):
+    """``reasoning_kind`` is ``summary`` or ``raw``; ``carries_reasoning`` asks the episode loop to put each earlier
+    turn's reasoning back on its assistant message, as the model's chat template renders it."""
+
     model: str
+    backend: str
+    reasoning_kind: str
+    carries_reasoning: bool
+    sampling: dict[str, float]
 
     def respond(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], attempt: Attempt) -> TeacherTurn:
         """The assistant turn after ``messages`` (the environment's observation, as the student reads it)."""
@@ -225,6 +270,19 @@ def _estimate_prompt_tokens(items: list[dict[str, Any]]) -> int:
     return len(text) // 3 + IMAGE_TOKENS_ESTIMATE * images
 
 
+def _estimate_chat_prompt_tokens(messages: list[dict[str, Any]]) -> int:
+    images = sum(
+        part.get("type") == "image_url"
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+    text = json.dumps(
+        [m if not isinstance(m.get("content"), list) else {**m, "content": ""} for m in messages], ensure_ascii=False
+    )
+    return len(text) // 3 + IMAGE_TOKENS_ESTIMATE * images
+
+
 def request_summary(params: dict[str, Any]) -> dict[str, Any]:
     """What a request sent, without its text or image bytes: every scalar parameter, the tool names, the input item
     kinds and each image's size and detail."""
@@ -275,11 +333,83 @@ def _finish_reason(response: Any, calls: list) -> str:
     return "tool_calls" if calls else "stop"
 
 
-class OpenAITeacher:
+class ApiTeacherBase(ABC):
+    """A teacher behind an HTTP API: a hard spend cap, and transient failures (rate limits, timeouts, 5xx) retried with
+    jittered exponential backoff; a refused optional sampling parameter is dropped once for the run."""
+
+    carries_reasoning = False
+
+    def __init__(self, client: openai.OpenAI, model: str, price: Price, spend_cap: SpendCap, max_output_tokens: int):
+        self.client = client
+        self.model = model
+        self.price = price
+        self.spend_cap = spend_cap
+        self.max_output_tokens = max_output_tokens
+
+    @abstractmethod
+    def _send(self, params: dict[str, Any]) -> Any:
+        """The API's response to ``params``."""
+
+    @abstractmethod
+    def _summary(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What ``params`` sent, without text or image bytes."""
+
+    @property
+    def dropped_params(self) -> set[str]:
+        """The optional parameters this model has refused, which no request to it sends any more."""
+        with _unsupported_lock:
+            return set(unsupported_by_model.get(self.model, ()))
+
+    def _reserve(self, prompt_tokens: int) -> float:
+        reserve = (
+            prompt_tokens * max(self.price.input, self.price.cache_write or 0.0)
+            + self.max_output_tokens * self.price.output
+        ) / 1e6
+        self.spend_cap.reserve(reserve)
+        return reserve
+
+    def _create(self, build: Callable[[], dict[str, Any]]) -> tuple[Any, dict[str, Any]]:
+        """The response and the parameters (``build()``, rebuilt after a refused parameter) that produced it. Raises
+        :class:`TeacherRequestError` on a refusal other than an optional sampling parameter, and once transient
+        failures outlast ``MAX_TRIES``."""
+        for tries in range(1, MAX_TRIES + 1):
+            params = {key: value for key, value in build().items() if key not in self.dropped_params}
+            try:
+                return self._send(params), params
+            except openai.BadRequestError as error:
+                param = find_unsupported_param(error)
+                if param is None or param not in params:
+                    raise self._failure("teacher request refused", error, params, tries) from None
+                with _unsupported_lock:
+                    unsupported_by_model.setdefault(self.model, set()).add(param)
+                logger.warning("%s refuses %r; sending without it from now on", self.model, param)
+            except (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError) as error:
+                if tries == MAX_TRIES:
+                    raise self._failure(f"teacher request failed {tries} times", error, params, tries) from None
+                wait = min(60.0, 2.0**tries) * (0.5 + random.random())
+                logger.warning("teacher request %d failed (%s); retrying in %.1fs", tries, redact(str(error)), wait)
+                time.sleep(wait)
+            except openai.APIError as error:
+                raise self._failure("teacher request refused", error, params, tries) from None
+        raise TeacherRequestError(
+            f"teacher request still refused after dropping {sorted(self.dropped_params)}",
+            {"request": self._summary(params), "dropped": sorted(self.dropped_params), "tries": MAX_TRIES},
+        )
+
+    def _failure(self, what: str, error: openai.APIError, params: dict[str, Any], tries: int) -> TeacherRequestError:
+        details = {**error_details(error), "request": self._summary(params), "dropped": sorted(self.dropped_params)}
+        details["tries"] = tries
+        logger.warning("%s: %s", what, details)
+        return TeacherRequestError(f"{what}: {details['error_class']} {details['message']}", details)
+
+
+class OpenAITeacher(ApiTeacherBase):
     """The Responses API with function tools and reasoning summaries, stateless (``store`` off, the full history sent
-    each turn). Transient failures (rate limits, timeouts, 5xx) retry with jittered exponential backoff; a refused
-    ``temperature`` is dropped once for the run. ``reasoning_effort`` ``None`` sends no reasoning settings, ``"none"``
-    turns reasoning off (and asks for no summary)."""
+    each turn, no earlier reasoning). ``reasoning_effort`` ``None`` sends no reasoning settings, ``"none"`` turns
+    reasoning off (and asks for no summary)."""
+
+    backend = "openai"
+    reasoning_kind = "summary"
 
     def __init__(
         self,
@@ -289,23 +419,16 @@ class OpenAITeacher:
         max_output_tokens: int,
         reasoning_effort: str | None,
     ):
-        self.client = client
-        self.model = model
-        self.price = PRICES[model]
-        self.spend_cap = spend_cap
-        self.max_output_tokens = max_output_tokens
+        super().__init__(client, model, PRICES[model], spend_cap, max_output_tokens)
         self.reasoning_effort = reasoning_effort
+        self.sampling: dict[str, float] = {}
 
     def respond(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], attempt: Attempt) -> TeacherTurn:
         items = response_input(messages)
-        reserve = (
-            _estimate_prompt_tokens(items) * max(self.price.input, self.price.cache_write or 0.0)
-            + self.max_output_tokens * self.price.output
-        ) / 1e6
-        self.spend_cap.reserve(reserve)
+        reserve = self._reserve(_estimate_prompt_tokens(items))
         cost = 0.0
         try:
-            response, params = self._create(items, response_tools(tools), attempt)
+            response, params = self._create(lambda: self._params(items, response_tools(tools), attempt))
             usage = _usage(response.usage)
             cost = usage_cost(usage, self.price)
         finally:
@@ -357,48 +480,158 @@ class OpenAITeacher:
             params["reasoning"] = {"effort": self.reasoning_effort}
             if self.reasoning_effort != "none":
                 params["reasoning"]["summary"] = "auto"
-        return {key: value for key, value in params.items() if key not in self.dropped_params}
+        return params
 
-    @property
-    def dropped_params(self) -> set[str]:
-        """The optional parameters this model has refused, which no request to it sends any more."""
-        with _unsupported_lock:
-            return set(unsupported_by_model.get(self.model, ()))
+    def _send(self, params: dict[str, Any]) -> Any:
+        return self.client.responses.create(**params)
 
-    def _create(
-        self, items: list[dict[str, Any]], tools: list[dict[str, Any]], attempt: Attempt
-    ) -> tuple[Any, dict[str, Any]]:
-        """The response and the parameters that produced it. Raises :class:`TeacherRequestError` on a refusal other
-        than an optional sampling parameter, and once transient failures outlast ``MAX_TRIES``."""
-        for tries in range(1, MAX_TRIES + 1):
-            params = self._params(items, tools, attempt)
-            try:
-                return self.client.responses.create(**params), params
-            except openai.BadRequestError as error:
-                param = find_unsupported_param(error)
-                if param is None or param not in params:
-                    raise self._failure("teacher request refused", error, params, tries) from None
-                with _unsupported_lock:
-                    unsupported_by_model.setdefault(self.model, set()).add(param)
-                logger.warning("%s refuses %r; sending without it from now on", self.model, param)
-            except (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError) as error:
-                if tries == MAX_TRIES:
-                    raise self._failure(f"teacher request failed {tries} times", error, params, tries) from None
-                wait = min(60.0, 2.0**tries) * (0.5 + random.random())
-                logger.warning("teacher request %d failed (%s); retrying in %.1fs", tries, redact(str(error)), wait)
-                time.sleep(wait)
-            except openai.APIError as error:
-                raise self._failure("teacher request refused", error, params, tries) from None
-        raise TeacherRequestError(
-            f"teacher request still refused after dropping {sorted(self.dropped_params)}",
-            {"request": request_summary(params), "dropped": sorted(self.dropped_params), "tries": MAX_TRIES},
-        )
+    def _summary(self, params: dict[str, Any]) -> dict[str, Any]:
+        return request_summary(params)
 
-    def _failure(self, what: str, error: openai.APIError, params: dict[str, Any], tries: int) -> TeacherRequestError:
-        details = {**error_details(error), "request": request_summary(params), "dropped": sorted(self.dropped_params)}
-        details["tries"] = tries
-        logger.warning("%s: %s", what, details)
-        return TeacherRequestError(f"{what}: {details['error_class']} {details['message']}", details)
+
+def chat_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The observation as Chat Completions messages: images stay data-URL ``image_url`` parts, and an assistant turn's
+    reasoning goes under ``reasoning_content``, the key every Token Factory model's template renders back."""
+    out = []
+    for message in messages:
+        sent = {key: value for key, value in message.items() if key not in ("thinking", "reasoning_content")}
+        reasoning = message.get("reasoning_content") or message.get("thinking")
+        if message["role"] == "assistant" and reasoning:
+            sent["reasoning_content"] = reasoning
+        out.append(sent)
+    return out
+
+
+def split_reasoning(message: Any) -> tuple[str, str, str]:
+    """(reasoning, visible text, where the reasoning was found) of a Chat Completions message: its
+    ``reasoning_content`` or ``reasoning`` field, else a think block leading its content, else none."""
+    fields = {**(getattr(message, "model_extra", None) or {}), **message.model_dump()}
+    content = message.content or ""
+    for name in REASONING_FIELDS:
+        if fields.get(name):
+            return fields[name], content, name
+    block = _THINK_BLOCK.match(content)
+    if block:
+        return block.group(1).strip(), content[block.end() :], "think_tags"
+    return "", content, "none"
+
+
+def chat_request_summary(params: dict[str, Any]) -> dict[str, Any]:
+    """What a Chat Completions request sent, without text or image bytes: every scalar parameter, the extra body, the
+    tool names, the message roles, how many assistant turns carried reasoning back, and each image's size."""
+    images = [
+        {"bytes": len(part["image_url"]["url"].partition(",")[2]) * 3 // 4}
+        for message in params["messages"]
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+        if part.get("type") == "image_url"
+    ]
+    return {
+        **{key: value for key, value in params.items() if key not in ("messages", "tools")},
+        "tools": [tool["function"]["name"] for tool in params["tools"]],
+        "messages": [message["role"] for message in params["messages"]],
+        "reasoning_carried": sum(bool(message.get("reasoning_content")) for message in params["messages"]),
+        "images": images,
+    }
+
+
+def _chat_usage(raw: Any, reasoning: str) -> dict[str, int]:
+    """Chat usage under the names the cost and the record use. A response that returns reasoning text but counts no
+    reasoning tokens is charged ``CHARS_PER_TOKEN`` characters a token, so visible tokens never include reasoning."""
+    prompt_details = getattr(raw, "prompt_tokens_details", None)
+    completion_details = getattr(raw, "completion_tokens_details", None)
+    counted = getattr(completion_details, "reasoning_tokens", None) or (raw.model_extra or {}).get("reasoning_tokens")
+    return {
+        "prompt_tokens": raw.prompt_tokens,
+        "completion_tokens": raw.completion_tokens,
+        "cached_tokens": getattr(prompt_details, "cached_tokens", None) or 0,
+        "reasoning_tokens": counted or min(raw.completion_tokens, math.ceil(len(reasoning) / CHARS_PER_TOKEN)),
+    }
+
+
+class TokenFactoryTeacher(ApiTeacherBase):
+    """An open-weight thinking model on Nebius Token Factory through Chat Completions: the slice as a base64 data URL,
+    function tools, the model card's sampling, and the model's own raw reasoning captured verbatim and sent back on
+    later turns. ``reasoning_effort`` ``None`` sends none, leaving the model's default."""
+
+    backend = "tokenfactory"
+    reasoning_kind = "raw"
+    carries_reasoning = True
+
+    def __init__(
+        self,
+        client: openai.OpenAI,
+        model: str,
+        spend_cap: SpendCap,
+        max_output_tokens: int,
+        reasoning_effort: str | None,
+    ):
+        spec = TOKEN_FACTORY_MODELS[model]
+        super().__init__(client, model, spec.price, spend_cap, max_output_tokens)
+        self.spec = spec
+        self.sampling = spec.sampling
+        self.reasoning_effort = reasoning_effort
+
+    def respond(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], attempt: Attempt) -> TeacherTurn:
+        sent = chat_messages(messages)
+        reserve = self._reserve(_estimate_chat_prompt_tokens(sent))
+        cost = 0.0
+        started = time.monotonic()
+        try:
+            response, params = self._create(lambda: self._params(sent, tools))
+            choice = response.choices[0]
+            reasoning, text, source = split_reasoning(choice.message)
+            usage = _chat_usage(response.usage, reasoning)
+            cost = usage_cost(usage, self.price)
+        finally:
+            self.spend_cap.settle(reserve, cost)
+        calls = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.function.name, "arguments": call.function.arguments},
+            }
+            for call in choice.message.tool_calls or []
+        ]
+        finish = choice.finish_reason
+        described = {
+            "id": response.id,
+            "model": response.model,
+            "finish_reason": finish,
+            "refusal": getattr(choice.message, "refusal", None),
+            "content_chars": len(text),
+            "reasoning_chars": len(reasoning),
+            "reasoning_source": source,
+            "tool_calls": len(calls),
+            "seconds": round(time.monotonic() - started, 2),
+        }
+        if not (text.strip() or calls):
+            logger.warning("teacher turn carries no content or call: %s, usage %s", described, usage)
+        return TeacherTurn(text, calls, finish, usage, cost, reasoning, chat_request_summary(params), described)
+
+    def _params(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        extra = {key: value for key, value in self.sampling.items() if key not in CHAT_SAMPLING_PARAMS}
+        if self.spec.template_kwargs:
+            extra["chat_template_kwargs"] = self.spec.template_kwargs
+        params = {
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "max_tokens": self.max_output_tokens,
+            **{key: value for key, value in self.sampling.items() if key in CHAT_SAMPLING_PARAMS},
+        }
+        if extra:
+            params["extra_body"] = extra
+        if self.reasoning_effort is not None:
+            params["reasoning_effort"] = self.reasoning_effort
+        return params
+
+    def _send(self, params: dict[str, Any]) -> Any:
+        return self.client.chat.completions.create(**params)
+
+    def _summary(self, params: dict[str, Any]) -> dict[str, Any]:
+        return chat_request_summary(params)
 
 
 _REGION_BOX = re.compile(r"'box': \[(\d+), (\d+), (\d+), (\d+)\]")
@@ -411,6 +644,10 @@ class FakeTeacher:
     one-line reasoning summary."""
 
     model = "fake-teacher"
+    backend = "fake"
+    reasoning_kind = "summary"
+    carries_reasoning = False
+    sampling: dict[str, float] = {}
 
     def respond(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], attempt: Attempt) -> TeacherTurn:
         turn = sum(m["role"] == "assistant" for m in messages)
