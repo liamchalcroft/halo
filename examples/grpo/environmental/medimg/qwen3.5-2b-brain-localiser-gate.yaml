@@ -1,0 +1,69 @@
+# Environmental GRPO go/no-go gate: Qwen3.5-2B on brain_localiser (one MRI slice per episode, sandboxed python tool),
+# 20 steps on one trainer GPU and one vLLM GPU. The dataset is the brain_v3b train split as rows of
+# {prompt, image (PNG path), boxes ([x, y, w, h] pixels in the 480 frame)}.
+# Launch (entry registers brain_localiser):
+#   torchrun --nproc_per_node=1 -m medimg.env.train <this config> --max_steps=20
+# Serve with the same chat template and:
+#   --reasoning-parser qwen3 --chat-template jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja
+#   --limit-mm-per-prompt '{"image":1,"video":0}' --enable-auto-tool-choice --tool-call-parser qwen3_xml
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3.5-2B
+attn_implementation: flash_attention_2
+chat_template: jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja
+force_chat_template: true
+freeze_vision_tower: true
+
+# --- Environment ---
+environment_type: brain_localiser
+max_turns: 4
+environment_kwargs:
+  gold_field: boxes
+  sandbox_backend: local  # unconfined: bubblewrap does not run under gVisor (Modal)
+rewards:
+  - source: environment
+
+# --- Rollouts ---
+rollout_server_url: "http://127.0.0.1:8000"
+rollout_connection_timeout: 600.0
+rollout_actor_budget: 16
+rollout_temperature: 1.0
+rollout_max_tokens: 2048
+rollout_max_thinking_tokens: 1024
+rollout_max_episode_tokens: 6144
+enable_prefetch: false
+train_on_sampled_tokens: true
+
+# --- Dataset ---
+dataset:
+- /runs/datasets/brain_v3b_localiser_train.jsonl
+test_size: 0.01
+images_field: image
+context_fields: [boxes]
+
+# --- GRPO (2 prompts x 8 generations per step) ---
+num_generations: 8
+beta: 0.0
+scale_rewards: batch
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 2.0e-06
+lr_scheduler_type: constant
+warmup_steps: 0
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-qwen3.5-2b-brain-localiser-gate
+eval_strategy: "no"
+save_strategy: "no"
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+log_completions: true
+save_completions: true
+num_completions_to_print: 2
+
+use_peft: false
