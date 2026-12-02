@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 """Environmental GRPO image rows against a live vLLM server on Qwen3.5: a turn sampled on an image, built into its
 training row by the trainer's own path (the engine's prompt ids, the placeholder fence, the processor's pixels, the
-M-RoPE token types), scores within the bf16 kernel gap of the engine's own log-probs on the same weights. The same row
-with blank pixels, and with another image of the same grid, must leave that gap, or the pixels never reached the
-forward.
+M-RoPE token types), scores within the bf16 kernel gap of the engine's own log-probs on the same weights, and within
+the gap a text-only turn shows on tokens of matched engine log-prob: image tokens run higher-entropy, so a raw ratio of
+the two gaps would read entropy as error. The same row with blank pixels, and with another image of the same grid, must
+leave that gap by a wide margin, or the pixels never reached the forward.
 
 Prerequisites (the server owns a GPU the trainer does not, serves the row's checkpoint and the vision template, and
 samples with no speculative decoding):
@@ -41,12 +42,22 @@ from tests.common.rank_log import log
 VLLM_SERVER_URL = env_str("VLLM_SERVER_URL") or "http://localhost:8000"
 MODEL_NAME = env_str("HALO_TEST_ENV_GRPO_VLM_MODEL", QWEN3_5_2B)
 QUESTION = "Describe this image in detail: the shapes, their colours and where they sit."
+TEXT_QUESTION = (
+    "Describe a picture of six coloured circles and squares on a gradient: their colours and where they sit."
+)
 SAMPLES = 4
 MAX_TOKENS = 96
 # The same-weights gate on the sampled tokens' log-probs, in nats.
 MAE_MAX = 0.05
 SIGNED_MEAN_MAX = 0.02
 P99_MAX = 0.3
+# Image-row gap over text-row gap within engine log-prob buckets, token-weighted; a bucket counts with this many tokens
+# on each side.
+BUCKET_EDGES = (-2.0, -1.0, -0.5, -0.1)
+BUCKET_MIN_TOKENS = 8
+BUCKET_RATIO_MAX = 1.5
+# A row whose pixels are wrong (blank, or another scene) scores at least this far from the engine, in nats.
+CONTROL_MAE_MIN = 0.1
 
 
 def _scene(seed: int) -> Image.Image:
@@ -69,8 +80,9 @@ def _served_model_id() -> str:
     return requests.get(f"{VLLM_SERVER_URL}/v1/models", timeout=60).json()["data"][0]["id"]
 
 
-def _sample_turn(model_id: str, uri: str) -> Message:
-    """One turn sampled on the image through the rollout wire, under the identity sampler, its captures attached."""
+def _sample_turn(model_id: str, question: str, images: tuple[str, ...]) -> Message:
+    """One turn sampled on ``images`` (none for a text turn) through the rollout wire, under the identity sampler, its
+    captures attached."""
     config = RolloutConfig(
         backend=VLLM_BACKEND,
         max_tokens=MAX_TOKENS,
@@ -79,7 +91,7 @@ def _sample_turn(model_id: str, uri: str) -> Message:
         chat_template_kwargs={"enable_thinking": False},
         **IDENTITY_SAMPLER,
     )
-    payload = build_payload([Message.user(QUESTION, (uri,)).to_dict()], config)
+    payload = build_payload([Message.user(question, images).to_dict()], config)
     response = requests.post(f"{VLLM_SERVER_URL}/v1/chat/completions", json=payload, timeout=300)
     response.raise_for_status()
     turn = turn_from_chat_completion(response.json(), config)
@@ -93,10 +105,10 @@ def _sample_turn(model_id: str, uri: str) -> Message:
     )
 
 
-def _row_host(processor) -> DistributedAsyncEnvironmentalGRPOTrainer:
-    """The trainer's tokenize and stack methods over the run state they read."""
+def _row_host(processor, *, vision: bool) -> DistributedAsyncEnvironmentalGRPOTrainer:
+    """The trainer's tokenize and stack methods over the run state they read, of an image run or a text run."""
     host = object.__new__(DistributedAsyncEnvironmentalGRPOTrainer)
-    host._vision_processor = processor
+    host._vision_processor = processor if vision else None
     host._rollout_routing_replay = False
     host._rollout_backend = VLLM_BACKEND
     host._batch_errors = BatchBuildFence()
@@ -124,6 +136,42 @@ def _trainer_logprobs(model, step, images: dict) -> torch.Tensor:
     return logps[step.completion_mask.bool()]
 
 
+def _sampled_rows(host, ctx, model_id: str, question: str, images: tuple[str, ...]):
+    """``SAMPLES`` turns sampled on ``question``, each built into its training row by the trainer's own path."""
+    rows = []
+    for _ in range(SAMPLES):
+        turn = _sample_turn(model_id, question, images)
+        result = RolloutResult(prompt=question, trajectory=Trajectory(messages=[Message.user(question, images), turn]))
+        (row,) = host._tokenize_trajectory_turns(result)
+        rows.append(
+            row._replace(
+                prompt_ids=row.prompt_ids.to(ctx.device),
+                completion_ids=row.completion_ids.to(ctx.device),
+                loss_mask=row.loss_mask.to(ctx.device, torch.bool),
+                sampling_logps=row.sampling_logps.to(ctx.device),
+            )
+        )
+    return rows
+
+
+def _bucketed_ratio(image: tuple[torch.Tensor, torch.Tensor], text: tuple[torch.Tensor, torch.Tensor]) -> float | None:
+    """The token-weighted mean, over engine log-prob buckets both sides fill, of the image rows' mean absolute gap over
+    the text rows'; each side is ``(trainer, engine)`` log-probs. ``None`` when no bucket holds enough of both."""
+    edges = torch.tensor(BUCKET_EDGES)
+    ratios, weights = [], []
+    image_bucket, text_bucket = (torch.bucketize(engine.cpu(), edges) for _, engine in (image, text))
+    image_gap, text_gap = ((trainer - engine).abs().cpu() for trainer, engine in (image, text))
+    for bucket in range(len(BUCKET_EDGES) + 1):
+        image_in, text_in = image_bucket == bucket, text_bucket == bucket
+        if image_in.sum() < BUCKET_MIN_TOKENS or text_in.sum() < BUCKET_MIN_TOKENS:
+            continue
+        ratios.append(image_gap[image_in].mean() / text_gap[text_in].mean().clamp_min(1e-6))
+        weights.append(float(image_in.sum()))
+    if not ratios:
+        return None
+    return float((torch.stack(ratios) * torch.tensor(weights)).sum() / sum(weights))
+
+
 def _gap(trainer: torch.Tensor, engine: torch.Tensor) -> dict[str, float]:
     diff = trainer - engine
     return {
@@ -146,20 +194,8 @@ def run(ctx) -> dict:
 
     uri, other_uri = (encode_grid_image(_scene(seed), processor.image_processor) for seed in (0, 1))
     other = build_task_vision(processor, (other_uri,))
-    host = _row_host(processor)
-    rows = []
-    for _ in range(SAMPLES):
-        turn = _sample_turn(model_id, uri)
-        result = RolloutResult(prompt=QUESTION, trajectory=Trajectory(messages=[Message.user(QUESTION, (uri,)), turn]))
-        (row,) = host._tokenize_trajectory_turns(result)
-        rows.append(
-            row._replace(
-                prompt_ids=row.prompt_ids.to(ctx.device),
-                completion_ids=row.completion_ids.to(ctx.device),
-                loss_mask=row.loss_mask.to(ctx.device, torch.bool),
-                sampling_logps=row.sampling_logps.to(ctx.device),
-            )
-        )
+    host = _row_host(processor, vision=True)
+    rows = _sampled_rows(host, ctx, model_id, QUESTION, (uri,))
     checks["placeholder_runs_match_the_engine"] = host._batch_errors.reason is None
     checks["every_row_carries_pixels"] = all(row.pixel_values is not None for row in rows)
     if not (checks["placeholder_runs_match_the_engine"] and checks["every_row_carries_pixels"]):
@@ -170,13 +206,25 @@ def run(ctx) -> dict:
     step = host._stack_rows(rows, ctx.device)
     images = {key: value for key, value in step.vision.items() if key != "num_images"}
     engine = step.sampling_logps[step.completion_mask.bool()]
-    gap = _gap(_trainer_logprobs(model, step, images), engine)
+    trainer = _trainer_logprobs(model, step, images)
+    gap = _gap(trainer, engine)
     metrics.update({f"gap/{name}": value for name, value in gap.items()})
     metrics["tokens"] = float(engine.numel())
     checks["mae_within_gate"] = gap["mae"] <= MAE_MAX
     checks["signed_mean_within_gate"] = abs(gap["signed_mean"]) <= SIGNED_MEAN_MAX
     checks["p99_within_gate"] = gap["p99"] <= P99_MAX
     log(f"  same weights, {engine.numel()} tokens: {gap}")
+
+    text_host = _row_host(processor, vision=False)
+    text_step = text_host._stack_rows(_sampled_rows(text_host, ctx, model_id, TEXT_QUESTION, ()), ctx.device)
+    text_engine = text_step.sampling_logps[text_step.completion_mask.bool()]
+    text_trainer = _trainer_logprobs(model, text_step, {})
+    metrics.update({f"text_gap/{name}": value for name, value in _gap(text_trainer, text_engine).items()})
+    ratio = _bucketed_ratio((trainer, engine), (text_trainer, text_engine))
+    checks["image_gap_matches_text_gap_by_logprob_bucket"] = ratio is not None and ratio <= BUCKET_RATIO_MAX
+    if ratio is not None:
+        metrics["bucketed_gap_ratio"] = ratio
+    log(f"  image over text gap, matched by engine log-prob bucket: {ratio}")
 
     controls = {
         "blank": images | {"pixel_values": torch.zeros_like(images["pixel_values"])},
@@ -185,7 +233,7 @@ def run(ctx) -> dict:
     for name, control in controls.items():
         moved = _gap(_trainer_logprobs(model, step, control), engine)
         metrics.update({f"{name}/{stat}": value for stat, value in moved.items()})
-        checks[f"{name}_pixels_leave_the_gate"] = moved["mae"] > MAE_MAX and moved["mae"] > 2 * gap["mae"]
+        checks[f"{name}_pixels_leave_the_gate"] = moved["mae"] >= CONTROL_MAE_MIN
         log(f"  {name} pixels: {moved}")
     return {"checks": checks, "metrics": metrics}
 
