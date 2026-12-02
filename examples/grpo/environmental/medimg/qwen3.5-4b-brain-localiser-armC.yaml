@@ -52,8 +52,8 @@ rollout_server_url: "http://127.0.0.1:8000"
 rollout_connection_timeout: 600.0
 rollout_actor_budget: 16
 rollout_temperature: 1.0
-rollout_max_tokens: 2048
-rollout_max_thinking_tokens: 1024
+rollout_max_tokens: 3072
+rollout_max_thinking_tokens: 2048
 rollout_max_episode_tokens: 8192
 # One turn's 2048-token cap at >= 35 tok/s per sequence; an episode's 8192 tokens at that rate, eight cells and the
 # White Circle cap (76 s) of arm C, so a straggler holds a ~60 s step for at most 6 min.
