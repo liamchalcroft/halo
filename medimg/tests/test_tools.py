@@ -110,9 +110,9 @@ def test_invalid_index_raises_before_logging():
     "code",
     [
         "x = img[10:20, 30:40].mean()\nprint(x)",
-        "import numpy as np\nfrom scipy import ndimage\nimport scipy.stats\nprint(ndimage.label(img > 0.5)[1])",
+        "import numpy as np\nprint(np.median(img[0:10, 0:10]), np.percentile(img, 99))",
         "for _ in range(3):\n    print(crop_stats(0, 0, 10, 10))",
-        "from collections import Counter\nprint(f'{Counter([1, 1])}')",
+        "from numpy import median\nstats = crop_stats(0, 0, 10, 10)\nprint(f'{median(img[0:4, 0:4]):.2f}', stats)",
     ],
 )
 def test_guard_admits_ordinary_analysis(code):
@@ -125,6 +125,13 @@ def test_guard_admits_ordinary_analysis(code):
         "import os",
         "import sys",
         "import scipy\nscipy.io",
+        "from scipy import ndimage",
+        "import math",
+        "import random",
+        "np.random.rand(480, 480)",
+        "raise SystemExit(0)",
+        "quit()",
+        "raise KeyboardInterrupt",
         "from numpy import load",
         "from numpy import *",
         "from numpy.lib import format",
@@ -143,6 +150,25 @@ def test_guard_admits_ordinary_analysis(code):
 )
 def test_guard_refuses_escapes(code):
     assert find_forbidden_construct(code) is not None
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "img = np.zeros((480, 480))",
+        "img += 1",
+        "del img",
+        "global img",
+        "(img := img * 2)",
+        "for img in [1]:\n    pass",
+        "import numpy as img",
+        "crop_stats = print",
+        "def window(*a):\n    return 0",
+        "x, threshold_regions = 1, 2",
+    ],
+)
+def test_guard_refuses_rebinding_img_or_a_helper(code):
+    assert "cannot be assigned, deleted or redefined" in find_forbidden_construct(code)
 
 
 def test_guard_lets_syntax_errors_fail_in_the_cell():
@@ -189,9 +215,10 @@ def test_failing_cell_reports_its_line_and_is_not_ok(workdir):
     assert outcome.regions == (("slice", (0, 0, 10, 10)),)
 
 
-def test_system_exit_is_a_failed_cell_not_a_lost_log(workdir):
-    outcome = run_cell(workdir, "print('bye')\nraise SystemExit(0)")
-    assert outcome is not None and not outcome.ok and outcome.observation.startswith("bye\nError")
+def test_early_exit_is_refused_before_anything_runs(workdir):
+    outcome = run_cell(workdir, "crop_stats(140, 190, 190, 240)\nraise SystemExit(0)")
+    assert not outcome.ok and outcome.regions == ()
+    assert "SystemExit" in outcome.observation
 
 
 def test_runner_refuses_guarded_code_itself(workdir):
@@ -301,9 +328,9 @@ def test_loop_tiling_earns_no_coverage_even_though_it_reads_everything(workdir):
         anatomy,
         inspections,
         False,
-        0.0,
     )
-    assert result.metrics["coverage"] == 0.0 and result.coverage == 0.0
+    assert result.metrics["coverage"] == 0.0 and result.metrics["empty_answer_examined"] == 0.0
+    assert result.outcome == 0.5
 
 
 def test_failing_cell_exits_with_the_failure_status(workdir):

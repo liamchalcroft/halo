@@ -1,0 +1,304 @@
+"""The ``brain_localiser`` environment: one 2D brain MRI slice on the first user turn, a sandboxed ``python`` tool over
+the full-resolution slice whose reads are logged as inspected regions, and the process reward of
+the reward R = outcome_weight * O + evidence_weight * E of :mod:`medimg.env.rewards`. Coverage, bilateral search,
+satisfaction of search and per-turn credit (``info["turn_credit"]``) are logged, never rewarded. Gold boxes stay in the
+host's context, never in the sandbox."""
+
+import base64
+import io
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from halo.config_validation import require_finite
+from halo.environments.episodes.episode_keys import (
+    COMPLETED_KEY,
+    CONTEXT_KEY,
+    EPISODE_SLICES_KEY,
+    SOLVE_RATE_KEY,
+    TASK_IMAGES_KEY,
+)
+from halo.environments.episodes.episode_scoring import EpisodeGrade
+from halo.environments.episodes.messages import Trajectory
+from halo.environments.protocols.native_tool_use import NativeToolUseEnvironment
+from halo.environments.registry import register_environment
+from halo.environments.sandbox.base import SANDBOX_DEFAULT_TIMEOUT, SandboxExecutor, SandboxSession
+from halo.environments.sandbox.factory import build_sandbox, warn_if_unisolated
+from halo.environments.sandbox.repl import format_sandbox_repl_output
+from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
+from medimg.env import rewards, tools
+
+SYSTEM_PROMPT = f"""You are a neuroradiologist reading a single 2D brain MRI slice for focal lesions. The image is \
+{rewards.FRAME_SIZE} x {rewards.FRAME_SIZE} pixels; coordinates are pixels in that frame, origin at the top-left, x to \
+the right (columns), y down (rows).
+
+The `python` tool runs a fresh Python process per call (nothing persists between calls) in which:
+- `img` is the slice as a {rewards.FRAME_SIZE} x {rewards.FRAME_SIZE} float array in [0, 1], indexed img[y, x].
+- `np` is numpy, the only module you may import; numpy.random, files, the operating system, exiting early and names \
+starting with an underscore are unavailable, and a call that tries them fails. `img` and the helper names cannot be \
+reassigned or deleted.
+- Helpers, with boxes as x1, y1, x2, y2 (x2 and y2 exclusive), each returning a small dict to print:
+  crop_stats(x1, y1, x2, y2): intensity statistics of a box, with a z-score against the whole head.
+  symmetry_diff(x1, y1, x2, y2): the box against its mirror across the estimated midline; with no arguments, the two \
+halves against each other and the most asymmetric areas.
+  threshold_regions(lo, hi, min_area=20, box=None): connected regions with intensity in [lo, hi].
+  window(level, width, box=None): how intensities fall in a display window.
+  intensity_profile(x1, y1, x2, y2, samples=16): intensities along a line.
+A read of `img` or a helper call counts as a region you examined when its coordinates are written as numbers in a \
+top-level statement of a call that runs without error, at most {tools.CREDITED_REGIONS_PER_CELL} per call; reads in \
+loops, functions or with computed coordinates still run but are not counted.
+
+Read as a radiologist: take in the whole slice, examine suspicious areas closely, compare with the opposite side, and \
+keep searching after a first finding, since a slice may hold several lesions or none. Base every reported box on a \
+region you examined, and report a slice as normal only after examining both sides of the brain.
+
+When you are done, reply without a tool call and end with one JSON block:
+```json
+{{"boxes": [{{"box": [x1, y1, x2, y2], "confidence": 0.9}}], "search_complete": true}}
+```
+List each lesion as a tight box with a confidence in [0, 1], at most {rewards.MAX_ANSWER_BOXES} boxes; give an empty \
+list when the slice shows no lesion."""
+
+
+def decode_slice(data_uri: str, size: int) -> tuple[np.ndarray, bool]:
+    """The grayscale uint8 slice of a PNG data URI at ``size`` x ``size``, and whether it had to be resized there."""
+    header, _, payload = data_uri.partition(",")
+    if not header.startswith("data:image/") or not header.endswith(";base64"):
+        raise ValueError(f"expected a base64 image data URI, got one starting {data_uri[:40]!r}")
+    image = Image.open(io.BytesIO(base64.b64decode(payload))).convert("L")
+    resized = image.size != (size, size)
+    if resized:
+        image = image.resize((size, size), Image.Resampling.BILINEAR)
+    return np.asarray(image, np.uint8), resized
+
+
+def panel_frame(anatomy: rewards.Anatomy) -> dict:
+    """The panels and midlines the sandbox's ``symmetry_diff`` mirrors across."""
+    return {
+        "panels": [
+            {
+                "bounds": list(panel.bounds),
+                "midline": None
+                if panel.midline is None
+                else {
+                    "point": list(panel.midline.point),
+                    "direction": list(panel.midline.direction),
+                    "score": panel.midline.score,
+                },
+            }
+            for panel in anatomy.panels
+        ]
+    }
+
+
+class BrainLocaliserEnvironment(NativeToolUseEnvironment):
+    """Graded against the row's gold boxes (``gold_field``, NOVA's [x, y, w, h] pixels), which must be listed in the
+    run's ``context_fields``. The objective is ``outcome_weight * O + evidence_weight * E``; ``evidence_weight: 0``
+    with ``outcome_weight: 1`` is the outcome-only arm."""
+
+    DEFAULT_MAX_TURNS = 8
+    DEFAULT_TOOL_SUCCESS_REWARD = 0.0
+    DEFAULT_TOOL_ERROR_PENALTY = 0.0
+    TAKES_IMAGES = True
+
+    def __init__(
+        self,
+        gold_field: str = "boxes",
+        outcome_weight: float = 0.98,
+        evidence_weight: float = 0.02,
+        unexamined_negative_credit: float = 0.5,
+        code_timeout: float = SANDBOX_DEFAULT_TIMEOUT,
+        system_prompt: str | None = None,
+        sandbox: SandboxExecutor | None = None,
+        sandbox_backend: str | None = None,
+        sandbox_url: str | None = None,
+        sandbox_options: dict | None = None,
+        **kwargs,
+    ):
+        require_finite(
+            type(self).__name__,
+            ge=0,
+            le=1,
+            outcome_weight=outcome_weight,
+            evidence_weight=evidence_weight,
+            unexamined_negative_credit=unexamined_negative_credit,
+        )
+        if outcome_weight + evidence_weight > 1:
+            raise ValueError(
+                f"outcome_weight + evidence_weight is {outcome_weight + evidence_weight}, above 1: the objective must "
+                "stay in [0, 1]. Lower either weight."
+            )
+        require_finite(type(self).__name__, gt=0, code_timeout=code_timeout)
+        self.sandbox = sandbox or build_sandbox(backend=sandbox_backend, url=sandbox_url, **(sandbox_options or {}))
+        self._owns_sandbox = sandbox is None
+        warn_if_unisolated(self.sandbox, type(self).__name__)
+        registry = NativeToolRegistry().register(
+            NativeTool(
+                name="python",
+                description="Run Python against the slice `img` and the inspection helpers; print what you need.",
+                parameters=[ToolParameter("code", "string", "Python source to run")],
+                handler=self._run_cell,
+            )
+        )
+        super().__init__(tool_registry=registry, system_prompt=system_prompt or SYSTEM_PROMPT, **kwargs)
+        self.gold_field = gold_field
+        self.outcome_weight = outcome_weight
+        self.evidence_weight = evidence_weight
+        self.unexamined_negative_credit = unexamined_negative_credit
+        self.code_timeout = code_timeout
+        self._slices: dict[int, tuple[np.ndarray, rewards.Anatomy, bool]] = {}
+        self._sessions: dict[int, SandboxSession] = {}
+
+    def rollout_metrics(self, trajectory: Trajectory) -> dict[str, float]:
+        metrics = super().rollout_metrics(trajectory)
+        for name, value in trajectory.info.get("localiser_metrics", {}).items():
+            metrics[SOLVE_RATE_KEY if name == "solve_rate" else f"outcome/{name}"] = value
+        return metrics
+
+    def close(self) -> None:
+        for session in self._sessions.values():
+            session.close()
+        self._sessions.clear()
+        if self._owns_sandbox:
+            self.sandbox.close()
+        super().close()
+
+    def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
+        trajectory = super()._reset_single(prompt, context)
+        trajectory.info.update(
+            {
+                "inspections": [],
+                "errored_turns": [],
+                "bilateral_global": False,
+                "guard_refusals": 0,
+                "lost_logs": 0,
+                "logged_regions": 0,
+                "uncredited_reads": 0,
+                "credited_unlogged": 0,
+            }
+        )
+        return trajectory
+
+    def _slice_for(self, trajectory: Trajectory) -> tuple[np.ndarray, rewards.Anatomy, bool]:
+        episode_id = trajectory.info["episode_id"]
+        if episode_id not in self._slices:
+            images = trajectory.info[CONTEXT_KEY].get(TASK_IMAGES_KEY) or ()
+            if len(images) != 1:
+                raise ValueError(
+                    f"{type(self).__name__} grades one slice per episode and got {len(images)} task images: run it "
+                    "as an image run (images_field) with one image per row."
+                )
+            image, resized = decode_slice(images[0], rewards.FRAME_SIZE)
+            self._slices[episode_id] = (image, rewards.build_anatomy(image), resized)
+        return self._slices[episode_id]
+
+    def _session_for(self, trajectory: Trajectory) -> SandboxSession:
+        episode_id = trajectory.info["episode_id"]
+        if episode_id not in self._sessions:
+            image, anatomy, _ = self._slice_for(trajectory)
+            session = self.sandbox.open_session()
+            for name, text in tools.session_files(image, panel_frame(anatomy)).items():
+                session.write_file(name, text)
+            self._sessions[episode_id] = session
+        return self._sessions[episode_id]
+
+    def _release_episode(self, episode_id: int) -> None:
+        self._slices.pop(episode_id, None)
+        session = self._sessions.pop(episode_id, None)
+        if session is not None:
+            session.close()
+
+    def _run_cell(self, code: str) -> str:
+        """Credits the regions :func:`tools.credited_regions` reads off the source that the run's log also records,
+        and only when the run exits 0: the log, which the cell shares a process with, can withdraw credit but never add
+        it. A cell that raises, times out or is refused credits none and its turn counts as redundant. Diagnostics:
+        ``uncredited_reads`` (logged, not in the source credit) and ``credited_unlogged`` (in the source credit, not
+        logged). Sandbox faults raise by class, as every sandbox tool's do."""
+        trajectory = self.active_trajectory()
+        info = trajectory.info
+        turn = trajectory.num_turns - 1
+        refusal = tools.find_forbidden_construct(code)
+        if refusal is not None:
+            info["guard_refusals"] += 1
+            info["errored_turns"].append(turn)
+            raise ToolCallRefused(refusal)
+        image, anatomy, _ = self._slice_for(trajectory)
+        credit = tools.credited_regions(code, panel_frame(anatomy), image.shape)
+        nonce = tools.new_nonce()
+        result = self._session_for(trajectory).run(
+            tools.RUNNER, stdin=tools.cell_stdin(nonce, code), timeout=self.code_timeout, language="python"
+        )
+        failed_cell = result.returncode == tools.CELL_FAILED_EXIT and not (result.timed_out or result.error)
+        if not result.ok and not failed_cell:
+            observation = format_sandbox_repl_output(result, self.code_timeout)
+            info["errored_turns"].append(turn)
+            return observation
+        logged = tools.parse_cell_output(result.stdout, nonce)
+        observation = logged.observation if logged is not None else result.stdout.strip() or tools.NO_OUTPUT
+        if failed_cell:
+            info["errored_turns"].append(turn)
+            return observation
+        logged_boxes = [] if logged is None else [(tool, box) for tool, box in logged.regions if box is not None]
+        info["lost_logs"] += logged is None
+        info["logged_regions"] += len(logged_boxes)
+        info["uncredited_reads"] += sum(region not in credit.regions for region in logged_boxes)
+        info["credited_unlogged"] += sum(region not in logged_boxes for region in credit.regions)
+        unconfirmed = list(logged_boxes)
+        for tool, box in credit.regions:
+            if (tool, box) in unconfirmed:
+                unconfirmed.remove((tool, box))
+                info["inspections"].append([turn, tool, *box])
+        logged_global = logged is not None and ("symmetry_diff", None) in logged.regions
+        info["bilateral_global"] |= credit.bilateral_global and logged_global
+        return observation
+
+    def _grade_episode(self, trajectory: Trajectory, context: dict[str, Any] | None = None) -> EpisodeGrade:
+        """Reads the row context stored at reset: ``context`` is the last turn's step context."""
+        ctx = trajectory.info[CONTEXT_KEY]
+        if self.gold_field not in ctx:
+            raise ValueError(
+                f"{type(self).__name__} grades against the row's {self.gold_field!r} column, which this episode's "
+                f"context lacks: list it in the run's context_fields."
+            )
+        gold = rewards.xywh_to_xyxy(ctx[self.gold_field] or [])
+        _, anatomy, resized = self._slice_for(trajectory)
+        completed = bool(trajectory.info.get(COMPLETED_KEY))
+        answer = rewards.parse_answer(trajectory.info.get("final_response", "")) if completed else None
+        inspections = [
+            rewards.Inspection(turn, tool, tuple(box)) for turn, tool, *box in trajectory.info["inspections"]
+        ]
+        score = rewards.score_episode(answer, gold, anatomy, inspections, trajectory.info["bilateral_global"])
+        assistant = [m for m in trajectory.messages if m.role == "assistant"]
+        credit = rewards.turn_credit(
+            len(assistant),
+            inspections,
+            set(trajectory.info["errored_turns"]),
+            gold,
+            anatomy,
+            len(assistant) - 1 if completed else None,
+        )
+        tokens = [None if m.token_ids is None else len(m.token_ids) for m in assistant]
+        trajectory.info["turn_credit"] = {
+            "u": credit,
+            "tokens": tokens,
+            "weights": None if None in tokens else rewards.token_weights(credit, tokens),
+        }
+        trajectory.info["localiser_metrics"] = {
+            **score.metrics,
+            **{
+                key: float(trajectory.info[key])
+                for key in ("guard_refusals", "lost_logs", "logged_regions", "uncredited_reads", "credited_unlogged")
+            },
+            "image_resized": float(resized),
+            "mask_fallback": float(anatomy.mask_fallback),
+            "turn_credit_mean": float(np.mean(credit)),
+            "turn_credit_max": float(np.max(credit)),
+            "redundant_turn_fraction": float(np.mean(np.asarray(credit) < 1)),
+        }
+        layout = "multipanel" if anatomy.multipanel else "asymmetric" if anatomy.asymmetric else "symmetric"
+        trajectory.info.setdefault(EPISODE_SLICES_KEY, {})["layout"] = layout
+        return EpisodeGrade(self.outcome_weight * score.outcome + self.evidence_weight * score.evidence)
+
+
+register_environment("brain_localiser", lambda config: BrainLocaliserEnvironment(**config), override=True)

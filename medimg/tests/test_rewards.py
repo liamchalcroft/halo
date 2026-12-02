@@ -25,9 +25,9 @@ def anatomy() -> rewards.Anatomy:
     return rewards.build_anatomy(synthetic_brain())
 
 
-def score(anatomy, boxes, gold_boxes, inspections=(), gamma=0.0, bilateral_global=False):
+def score(anatomy, boxes, gold_boxes, inspections=(), bilateral_global=False):
     answer = parse_answer(answer_text(boxes))
-    return score_episode(answer, gold(*gold_boxes), anatomy, list(inspections), bilateral_global, gamma)
+    return score_episode(answer, gold(*gold_boxes), anatomy, list(inspections), bilateral_global)
 
 
 def crop(box, turn=0, tool="crop_stats") -> Inspection:
@@ -96,105 +96,136 @@ def test_matching_drops_pairs_below_the_threshold():
     assert rewards.match_boxes(gold((0, 0, 10, 10)), gold((9, 9, 19, 19)), min_iou=0.1) == []
 
 
-# Outcome and its hack cases (gamma 1: no gate)
+# Outcome and its hack cases
 
 
 def test_exact_box_scores_one(anatomy):
-    result = score(anatomy, [LESION], [LESION], gamma=1.0)
-    assert result.outcome == pytest.approx(1.0) and result.gated == pytest.approx(1.0)
+    assert score(anatomy, [LESION], [LESION]).outcome == pytest.approx(1.0)
 
 
-def test_lesion_free_slice_pays_an_empty_answer_and_nothing_else(anatomy):
-    assert score(anatomy, [], []).gated == 1.0
-    assert score(anatomy, [LESION], [], gamma=1.0).outcome == 0.0
+def test_lesion_free_slice_pays_an_examined_empty_answer_and_nothing_else(anatomy):
+    assert score(anatomy, [], [], tiles(100)).outcome == 1.0
+    assert score(anatomy, [LESION], [], tiles(100)).outcome == 0.0
+
+
+@pytest.mark.parametrize(
+    ("inspections", "bilateral_global", "expected"),
+    [
+        ((), False, 0.5),
+        ((), True, 1.0),
+        (((100, 150, 230, 320),), False, 0.5),  # one side only
+        (((100, 150, 230, 320), (250, 150, 380, 320)), False, 1.0),  # a focal look at each side
+        (((120, 200, 160, 240), (320, 200, 360, 240)), False, 0.5),  # each side, under 20 percent of it
+        (((0, 0, 480, 480),), False, 0.5),  # whole frame: not focal
+    ],
+)
+def test_negative_answer_needs_both_hemispheres_examined(anatomy, inspections, bilateral_global, expected):
+    result = score(anatomy, [], [], [crop(box) for box in inspections], bilateral_global)
+    assert result.outcome == expected
+    assert result.metrics["empty_answer_examined"] == float(expected == 1.0)
+
+
+def test_unexamined_negative_credit_is_configurable(anatomy):
+    answer = parse_answer(answer_text([]))
+    assert score_episode(answer, gold(), anatomy, [], False, unexamined_negative_credit=0.2).outcome == 0.2
+
+
+def test_hemispheres_split_the_head_at_the_midline(anatomy):
+    xs = np.mgrid[0:480, 0:480][1]
+    assert xs[anatomy.hemispheres == 0].max() <= 240 <= xs[anatomy.hemispheres == 1].min()
+    assert ((anatomy.hemispheres >= 0) == anatomy.foreground).all()
 
 
 def test_empty_answer_on_a_lesion_scores_zero(anatomy):
-    assert score(anatomy, [], [LESION], gamma=1.0).outcome == 0.0
+    assert score(anatomy, [], [LESION]).outcome == 0.0
 
 
 def test_giant_box_earns_nothing(anatomy):
-    assert score(anatomy, [(0, 0, 480, 480)], [LESION], gamma=1.0).outcome == 0.0
+    assert score(anatomy, [(0, 0, 480, 480)], [LESION]).outcome == 0.0
 
 
 def test_oversized_box_pays_iou_times_area_penalty(anatomy):
-    result = score(anatomy, [(90, 90, 130, 130)], [(100, 100, 120, 120)], gamma=1.0)
+    result = score(anatomy, [(90, 90, 130, 130)], [(100, 100, 120, 120)])
     assert result.outcome == pytest.approx(0.25 * 0.5)
 
 
 def test_extra_boxes_dilute_the_outcome(anatomy):
     decoys = [(300 + 15 * i, 50, 310 + 15 * i, 60) for i in range(9)]
-    assert score(anatomy, [LESION, *decoys], [LESION], gamma=1.0).outcome == pytest.approx(0.1)
+    assert score(anatomy, [LESION, *decoys], [LESION]).outcome == pytest.approx(0.1)
 
 
 def test_missing_answer_scores_zero_everywhere(anatomy):
-    result = score_episode(None, gold(LESION), anatomy, tiles(60), True, 1.0)
-    assert (result.outcome, result.gated, result.coverage) == (0.0, 0.0, 0.0)
+    result = score_episode(None, gold(LESION), anatomy, [crop(LESION)], True)
+    assert (result.outcome, result.evidence) == (0.0, 0.0)
     assert result.metrics["answer_valid"] == 0.0
 
 
-# Evidence gate
+# Evidence
 
 
-def test_ungrounded_box_loses_its_credit_at_gamma_zero(anatomy):
-    result = score(anatomy, [LESION], [LESION])
-    assert result.outcome == pytest.approx(1.0) and result.gated == 0.0
-
-
-def test_gamma_keeps_its_share_of_ungrounded_credit(anatomy):
-    assert score(anatomy, [LESION], [LESION], gamma=0.5).gated == pytest.approx(0.5)
+def test_outcome_ignores_inspections(anatomy):
+    assert score(anatomy, [LESION], [LESION]).outcome == score(anatomy, [LESION], [LESION], tiles(60)).outcome
 
 
 @pytest.mark.parametrize(
-    ("region", "grounded"),
+    ("region", "supports"),
     [
-        ((120, 170, 210, 260), True),  # 8100 px <= 9 * 32^2
-        ((115, 165, 215, 265), False),  # 10000 px: too large to ground a 20 x 20 box
-        ((150, 200, 160, 220), True),  # exactly half of the box
-        ((150, 200, 158, 220), False),  # 40 percent of the box
-        ((0, 0, 480, 480), False),  # whole image, not focal
+        (LESION, True),
+        ((140, 190, 200, 250), True),  # 60 x 60: twice the lesion's width and height
+        ((139, 190, 200, 250), False),  # 61 wide: more than twice
+        ((150, 200, 180, 224), True),  # 80 percent of the lesion
+        ((150, 200, 180, 223), False),  # 77 percent
+        ((0, 0, 480, 480), False),  # whole frame
+        ((100, 150, 230, 280), False),  # enlarged around it
     ],
 )
-def test_grounding_needs_a_focal_close_region(anatomy, region, grounded):
-    box = (150, 200, 170, 220)
-    result = score(anatomy, [box], [box], [crop(region)])
-    assert result.gated == pytest.approx(1.0 if grounded else 0.0)
+def test_evidence_needs_an_inspection_close_to_the_gold_box(anatomy, region, supports):
+    result = score(anatomy, [LESION], [LESION], [crop(region)])
+    assert result.evidence == (1.0 if supports else 0.0)
 
 
-def test_grounding_counts_against_false_positives(anatomy):
+def test_evidence_counts_only_lesions_the_answer_found(anatomy):
+    second = (300, 300, 330, 330)
+    inspections = [crop(LESION), crop(second)]
+    assert score(anatomy, [LESION], [LESION, second], inspections).evidence == pytest.approx(0.5)
+    assert score(anatomy, [], [LESION, second], inspections).evidence == 0.0
+    assert score(anatomy, [LESION, second], [LESION, second], [crop(LESION)]).evidence == pytest.approx(0.5)
+
+
+def test_evidence_is_zero_on_lesion_free_slices(anatomy):
+    assert score(anatomy, [], [], [crop(LESION)]).evidence == 0.0
+
+
+def test_grounding_is_reported_not_rewarded(anatomy):
     decoy = (300, 300, 320, 320)
     result = score(anatomy, [LESION, decoy], [LESION], [crop(LESION), crop(decoy)])
-    assert result.gated == pytest.approx(0.5)
+    assert result.outcome == pytest.approx(0.5) and result.evidence == 1.0
     assert result.metrics["grounded_fraction"] == 1.0
     assert result.metrics["copied_box_fraction"] == 1.0
 
 
-# Coverage
+# Coverage: metrics only
 
 
-def test_full_focal_coverage_pays_the_capped_bonus(anatomy):
+def test_coverage_and_bilateral_search_do_not_change_the_score(anatomy):
+    bare = score(anatomy, [LESION], [LESION], [crop(LESION)])
+    searched = score(anatomy, [LESION], [LESION], [crop(LESION), *tiles(100)], bilateral_global=True)
+    assert searched.metrics["coverage"] == 1.0 and bare.metrics["coverage"] < 1.0
+    assert (searched.outcome, searched.evidence) == (bare.outcome, bare.evidence)
+
+
+def test_full_focal_coverage_is_reported(anatomy):
     result = score(anatomy, [], [], tiles(100))
     assert result.metrics["coverage"] == 1.0 and result.metrics["bilateral"] == 1.0
-    assert result.coverage == pytest.approx(rewards.COVERAGE_WEIGHT)
 
 
 def test_non_focal_tiles_cover_nothing(anatomy):
-    result = score(anatomy, [], [], tiles(240))
-    assert result.metrics["coverage"] == 0.0 and result.coverage == 0.0
+    assert score(anatomy, [], [], tiles(240)).metrics["coverage"] == 0.0
 
 
 def test_one_sided_search_is_not_bilateral_unless_compared_globally(anatomy):
-    one_side = score(anatomy, [], [], tiles(100, x_stop=200))
-    assert one_side.metrics["bilateral"] == 0.0 and one_side.coverage == 0.0
-    compared = score(anatomy, [], [], tiles(100, x_stop=200), bilateral_global=True)
-    coverage = compared.metrics["coverage"]
-    assert 0 < coverage < 1
-    assert compared.coverage == pytest.approx(rewards.COVERAGE_WEIGHT * min(1.0, coverage / 0.6))
-
-
-def test_coverage_pays_nothing_without_a_gated_outcome(anatomy):
-    result = score(anatomy, [(300, 300, 320, 320)], [], tiles(100))
-    assert result.gated == 0.0 and result.coverage == 0.0
+    assert score(anatomy, [], [], tiles(100, x_stop=200)).metrics["bilateral"] == 0.0
+    assert score(anatomy, [], [], tiles(100, x_stop=200), bilateral_global=True).metrics["bilateral"] == 1.0
 
 
 # Zones
