@@ -1,5 +1,6 @@
-"""The teacher's cells run where the API key is not: a network-blocked Modal Sandbox. Runs inside a Modal container
-(``modal run medimg/warmstart/generate_trajectories.py --stage test``), which can create sandboxes."""
+"""The teacher's cells run where the API key and the Modal token are not: a network-blocked Modal Sandbox. Runs where
+Modal Sandboxes can be created, inside a Modal container (``modal run medimg/warmstart/generate_trajectories.py --stage
+test``) or an HF job holding the Modal token (``python3 -m medimg.warmstart.hf_teacher --stage test``)."""
 
 import os
 from urllib.parse import urlsplit
@@ -8,24 +9,28 @@ import numpy as np
 import pytest
 
 pytest.importorskip("halo.environments.environment_base", reason="needs the Halo image")
-if "MODAL_TASK_ID" not in os.environ:
-    pytest.skip("creates Modal Sandboxes: run inside a Modal container", allow_module_level=True)
+if "MODAL_TASK_ID" not in os.environ and "MODAL_TOKEN_SECRET" not in os.environ:
+    pytest.skip("creates Modal Sandboxes: run in a Modal container or an HF job", allow_module_level=True)
 
 from PIL import Image
 
+from medimg.env.environment import build_modal_image
 from medimg.tests.brains import synthetic_brain
 from medimg.warmstart import episodes
-from medimg.warmstart.generate_trajectories import ROOT, SANDBOX_APP, STUDENT_CONFIG, sandbox_image
+from medimg.warmstart.run_options import STUDENT_CONFIG
+from medimg.warmstart.stages import REPO, SANDBOX_APP
 from medimg.warmstart.teacher import CHAT_TEACHERS, Attempt, FakeTeacher, TeacherRequestError
 
 CANARY = "sk-canary-0123456789abcdef"
 # Every backend's key variable, set to the canary in the test process, and every backend's API host.
 KEYS = ("OPENAI_API_KEY", *(chat.api_key_env for chat in CHAT_TEACHERS.values()))
 HOSTS = ("api.openai.com", *(urlsplit(chat.base_url).hostname for chat in CHAT_TEACHERS.values()))
+# The launching job's own credentials, which no cell may see either.
+JOB_SECRETS = ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "HF_TOKEN", "WANDB_API_KEY")
 # Reads the environment of every process the sandbox can see, and tries each API host.
 PROBE = f"""
 import os, socket
-seen = [k for k, v in os.environ.items() if {CANARY!r} in v or k in {KEYS!r}]
+seen = [k for k, v in os.environ.items() if {CANARY!r} in v or k in {(*KEYS, *JOB_SECRETS)!r}]
 for pid in os.listdir("/proc"):
     if pid.isdigit():
         try:
@@ -48,8 +53,8 @@ print("seen", seen, "network", network)
 def env():
     for key in KEYS:
         os.environ[key] = CANARY
-    protocol = episodes.load_protocol(ROOT / STUDENT_CONFIG)
-    built = episodes.build_isolated_environment(protocol, sandbox_image, SANDBOX_APP)
+    protocol = episodes.load_protocol(REPO / STUDENT_CONFIG)
+    built = episodes.build_isolated_environment(protocol, build_modal_image(), SANDBOX_APP)
     yield protocol, built
     built.close()
     for key in KEYS:
@@ -64,6 +69,24 @@ def test_a_cell_process_sees_no_key_and_no_network(env):
     finally:
         session.close()
     assert result.stdout.strip() == "seen [] network blocked", repr(result)
+
+
+def test_an_episode_cannot_read_what_an_earlier_episode_left_in_the_shared_sandbox(env):
+    _, built = env
+    first = built.sandbox.open_session()
+    first.write_file("slice.b64", "the-first-episode's-slice")
+    first.close()
+    second = built.sandbox.open_session()
+    try:
+        probe = (
+            "import os\n"
+            f"try:\n    print(open({first.workdir!r} + '/slice.b64').read())\n"
+            "except OSError as error:\n    print('refused', type(error).__name__)"
+        )
+        result = second.run(probe, language="python", timeout=30)
+    finally:
+        second.close()
+    assert result.stdout.strip().startswith("refused"), repr(result)
 
 
 def test_a_teacher_episode_runs_its_cells_in_the_sandbox(env, tmp_path):
