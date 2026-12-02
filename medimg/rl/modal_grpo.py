@@ -7,8 +7,8 @@ The image is Halo's training image with Halo's vLLM image layered in as a separa
 patches all come along). The two stacks never share an interpreter, as in the compose file. Before vLLM boots, the
 config's sandbox backend runs one cell, so a sandbox that cannot start fails the job before any GPU work.
 
-The run directory (config, trainer.log, vllm.log, result.json, output/) lands on Volume halo-runs at /runs/<run_name>.
-The model is the config's model_name_or_path unless --model names another; wandb logs when the Modal secret
+The run directory lands on Volume halo-runs at /runs/<run_name>: config.yaml (the config with report_to and run_name
+set, which takes no CLI override), trainer.log, vllm.log, result.json and output/. The model is the config's model_name_or_path unless --model names another; wandb logs when the Modal secret
 wandb-secret exists (project halo-brain-localiser) unless --no-wandb:
     modal run medimg/rl/modal_grpo.py \
         --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-regate.yaml --steps 20 \
@@ -227,6 +227,7 @@ def train(
     max_model_len: int,
     chat_template: str,
     extra_env: dict,
+    wandb: bool,
 ) -> dict:
     import yaml  # noqa: PLC0415  in the training image only, not in the launching host's environment
 
@@ -235,7 +236,13 @@ def train(
     out.mkdir(parents=True, exist_ok=True)
     (pathlib.Path(RUNS) / "scratch").mkdir(exist_ok=True)
     subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader"], check=True)
-    model = model or yaml.safe_load(pathlib.Path("/workspace", config).read_text())["model_name_or_path"]
+    # report_to takes no CLI override, so the run trains on a copy of the config that sets it.
+    cfg = yaml.safe_load(pathlib.Path("/workspace", config).read_text())
+    cfg["report_to"] = "wandb" if wandb else "none"
+    cfg["run_name"] = run_name
+    config = str(out / "config.yaml")
+    pathlib.Path(config).write_text(yaml.safe_dump(cfg, sort_keys=False))
+    model = model or cfg["model_name_or_path"]
     subprocess.run(["python", "-c", SANDBOX_PROBE, config], cwd="/workspace", timeout=600, check=True)
 
     trainer_gpus = ",".join(str(i) for i in range(gpus - 1))
@@ -319,16 +326,14 @@ def main(
         raise SystemExit("--gpus must be at least 2: the last GPU serves rollouts, the rest train")
     env = dict(kv.split("=", 1) for kv in extra_env.split(",") if kv)
     secrets = [modal.Secret.from_name("hf-token")]
-    if not no_wandb and "wandb-secret" in {s.name for s in modal.Secret.objects.list()}:
+    wandb = not no_wandb and "wandb-secret" in {s.name for s in modal.Secret.objects.list()}
+    if wandb:
         secrets.append(modal.Secret.from_name("wandb-secret"))
         env = {"WANDB_PROJECT": WANDB_PROJECT, "WANDB_NAME": run_name, **env}
-        overrides = f"--report_to=wandb --run_name={run_name} {overrides}"
-    else:
-        overrides = f"--report_to=none {overrides}"
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     fn = train.with_options(gpu=f"{gpu}:{gpus}", timeout=timeout_min * 60, secrets=secrets)
     result = fn.remote(
-        run_name, model, config, steps, gpus, entry, overrides, vllm_args, max_model_len, chat_template, env
+        run_name, model, config, steps, gpus, entry, overrides, vllm_args, max_model_len, chat_template, env, wandb
     )
     logger.info(json.dumps(result, indent=1))
     if result.get("trainer_returncode") != 0:
