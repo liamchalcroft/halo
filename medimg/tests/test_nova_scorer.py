@@ -82,6 +82,25 @@ def test_bootstrap_resamples_whole_cases():
     assert per_image["tp30"]["low"] < per_image["tp30"]["difference"] == 3.0 < per_image["tp30"]["high"]
 
 
+def test_single_set_bootstrap_brackets_its_value_and_collapses_on_one_case():
+    gold = {f"i{k}": [[0, 0, 10, 10]] for k in range(20)}
+    half = {f"i{k}": [p(0, 0, 10, 10)] for k in range(10)}
+    one_case = nova_scorer.bootstrap(half, gold, dict.fromkeys(gold, "case"), resamples=50)
+    assert one_case["acc50"] == {"value": 0.5, "low": 0.5, "high": 0.5}
+    per_image = nova_scorer.bootstrap(half, gold, lambda image: image, resamples=200, seed=1)
+    assert per_image["acc50"]["low"] < 0.5 < per_image["acc50"]["high"]
+    assert per_image["map30"]["value"] == pytest.approx(score(half, gold)["map30"])
+
+
+def test_single_set_bootstrap_draws_the_paired_bootstraps_cases():
+    gold = {f"i{k}": [[0, 0, 10, 10]] for k in range(12)}
+    some = {f"i{k}": [p(0, 0, 10, 10)] for k in range(5)}
+    single = nova_scorer.bootstrap(some, gold, lambda image: image, resamples=100, seed=3)
+    paired = nova_scorer.paired_bootstrap({}, some, gold, lambda image: image, resamples=100, seed=3)
+    assert paired["acc50"]["low"] == pytest.approx(single["acc50"]["low"])
+    assert paired["acc50"]["high"] == pytest.approx(single["acc50"]["high"])
+
+
 def test_definitions_name_every_reported_metric():
     for phrase in ("AP@t", "mAP30", "mAP50:95", "TP30", "ACC50", "101 recall points", "Paired bootstrap"):
         assert phrase in nova_scorer.DEFINITIONS

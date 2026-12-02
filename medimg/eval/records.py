@@ -1,0 +1,162 @@
+"""The localiser eval's splits, its per-episode prediction records and their aggregation: the NOVA metrics with
+case-clustered intervals, and the episode statistics (answer and parse rates, turns, failed cells, empty answers)."""
+
+import random
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+
+from medimg.env.rewards import parse_answer
+from medimg.eval import nova_scorer
+
+# brain_v3b's held-out patient split the eval reads; train is never evaluated.
+BRAIN_VAL_SPLIT = "dev"
+# The training rows name the slice's sequence; NOVA's sequence is only in its caption, which the eval never shows.
+NOVA_PROMPT = "A brain MRI slice. Find every focal lesion and give its bounding box."
+
+
+def brain_prompt(sequence: str) -> str:
+    """The prompt of the localiser's training rows."""
+    return f"A {sequence} brain MRI slice. Find every focal lesion and give its bounding box."
+
+
+def _limited(rows: list[dict[str, Any]], limit: int, seed: int) -> list[dict[str, Any]]:
+    """The first ``limit`` rows (0: all) of a seeded shuffle of ``rows`` in image order."""
+    rows = sorted(rows, key=lambda row: row["image"])
+    if limit and limit < len(rows):
+        rows = random.Random(seed).sample(rows, limit)
+    return rows
+
+
+def brain_val_rows(manifest: Sequence[dict[str, Any]], limit: int, seed: int) -> list[dict[str, Any]]:
+    """Eval rows of brain_v3b's ``BRAIN_VAL_SPLIT``, clustered by patient."""
+    rows = [
+        {
+            "image": f"brain_v3b/slices/{row['image']}",
+            "case": row["patient_id"],
+            "prompt": brain_prompt(row["sequence"]),
+            "gold": row["boxes"],
+        }
+        for row in manifest
+        if row["split"] == BRAIN_VAL_SPLIT
+    ]
+    return _limited(rows, limit, seed)
+
+
+def nova_rows(manifest: Sequence[dict[str, Any]], limit: int, seed: int) -> list[dict[str, Any]]:
+    """Eval rows of NOVA, clustered by case (one patient each)."""
+    rows = [
+        {"image": f"nova/{row['image']}", "case": row["case_id"], "prompt": NOVA_PROMPT, "gold": row["boxes"]}
+        for row in manifest
+    ]
+    return _limited(rows, limit, seed)
+
+
+def _without_image_bytes(message: dict[str, Any], image: str) -> dict[str, Any]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return message
+    parts = [
+        {"type": "image_url", "image_url": {"url": image}} if part.get("type") == "image_url" else part
+        for part in content
+    ]
+    return {**message, "content": parts}
+
+
+def episode_record(row: dict[str, Any], attempt: int, sample: dict[str, Any]) -> dict[str, Any]:
+    """One prediction record from an eval sample (``collect_results`` with ``collect_trajectories``): the parsed
+    boxes ([x1, y1, x2, y2] pixels) of a completed episode's final answer, none for an episode that never answered or
+    whose answer does not parse, and the episode's statistics. The image's data URI is replaced by its id."""
+    trajectory = sample.get("trajectory") or {}
+    info = trajectory.get("info") or {}
+    stats = sample.get("stats") or {}
+    completed = bool(info.get("completed"))
+    final_response = info.get("final_response") if completed else None
+    answer = parse_answer(final_response) if final_response else None
+    predictions = (
+        []
+        if answer is None
+        else [
+            {"box": [float(v) for v in box], "confidence": float(c)}
+            for box, c in zip(answer.boxes, answer.confidences, strict=True)
+        ]
+    )
+    return {
+        "image": row["image"],
+        "case": row["case"],
+        "attempt": attempt,
+        "gold": row["gold"],
+        "lesion": bool(row["gold"]),
+        "completed": completed,
+        "parsed": answer is not None,
+        "predictions": predictions,
+        "turns": stats.get("generations", 0),
+        "tool_calls": info.get("total_tool_calls", 0),
+        "failed_cells": len(info.get("errored_turns", ())),
+        "guard_refusals": info.get("guard_refusals", 0),
+        "length_capped": bool(stats.get("length_capped")),
+        "completion_tokens": stats.get("completion_tokens", 0),
+        "reward": sample.get("reward"),
+        "error": sample.get("error"),
+        "generation_error": sample.get("generation_error"),
+        "final_response": final_response,
+        "messages": [_without_image_bytes(m, row["image"]) for m in trajectory.get("messages", ())],
+    }
+
+
+def _rate(numerator: float, denominator: float) -> float | None:
+    return numerator / denominator if denominator else None
+
+
+def episode_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Episode statistics over ``records``. ``answer_rate``: episodes that ended in a final answer within the turn
+    cap; ``parse_rate``: episodes whose final answer parses; ``tool_cell_failure_rate``: failed or refused cells over
+    tool calls; ``empty_answer_rate``: parsed answers listing no box, on lesion-free and on lesion slices."""
+    n = len(records)
+    calls = sum(r["tool_calls"] for r in records)
+    empty = {}
+    for kind, lesion in (("lesion_free", False), ("lesion", True)):
+        parsed = [r for r in records if r["lesion"] == lesion and r["parsed"]]
+        empty[kind] = {
+            "episodes": sum(r["lesion"] == lesion for r in records),
+            "parsed": len(parsed),
+            "rate": _rate(sum(not r["predictions"] for r in parsed), len(parsed)),
+        }
+    return {
+        "episodes": n,
+        "answer_rate": _rate(sum(r["completed"] for r in records), n),
+        "parse_rate": _rate(sum(r["parsed"] for r in records), n),
+        "mean_turns": float(np.mean([r["turns"] for r in records])) if n else None,
+        "mean_tool_calls": calls / n if n else None,
+        "tool_cell_failure_rate": _rate(sum(r["failed_cells"] for r in records), calls),
+        "length_capped_rate": _rate(sum(r["length_capped"] for r in records), n),
+        "mean_completion_tokens": float(np.mean([r["completion_tokens"] for r in records])) if n else None,
+        "mean_boxes_per_answer": _rate(sum(len(r["predictions"]) for r in records), sum(r["parsed"] for r in records)),
+        "empty_answer_rate": empty,
+        "episode_errors": sum(r["error"] is not None for r in records),
+        "generation_errors": sum(r["generation_error"] is not None for r in records),
+    }
+
+
+def split_metrics(
+    records: Sequence[dict[str, Any]], resamples: int = 2000, confidence_level: float = 0.95, seed: int = 0
+) -> dict[str, Any]:
+    """NOVA metrics of the first attempt at each image with case-clustered percentile intervals, and the episode
+    statistics of that attempt and of every attempt."""
+    first = [r for r in records if r["attempt"] == 0]
+    gold = {r["image"]: r["gold"] for r in first}
+    predictions = {
+        r["image"]: [nova_scorer.Prediction(tuple(p["box"]), p["confidence"]) for p in r["predictions"]] for r in first
+    }
+    cases = {r["image"]: r["case"] for r in first}
+    return {
+        "images": len(first),
+        "cases": len(set(cases.values())),
+        "gold_boxes": sum(len(boxes) for boxes in gold.values()),
+        "metrics": nova_scorer.bootstrap(predictions, gold, cases, resamples, confidence_level, seed),
+        "bootstrap": {"resamples": resamples, "confidence_level": confidence_level, "seed": seed, "unit": "case"},
+        "episodes": episode_summary(first),
+        "episodes_all_attempts": episode_summary(records),
+        "definitions": nova_scorer.DEFINITIONS,
+    }

@@ -161,7 +161,7 @@ runpy.run_path("scripts/training/sft.py", run_name="__main__")
 """
 
 
-def _tee(cmd: str, log: pathlib.Path, prefix: str, env: dict, cwd: str = "/workspace"):
+def tee(cmd: str, log: pathlib.Path, prefix: str, env: dict, cwd: str = "/workspace"):
     return subprocess.Popen(
         ["bash", "-o", "pipefail", "-c", f"{cmd} 2>&1 | tee {log} | sed -u 's/^/[{prefix}] /'"],
         env=env,
@@ -170,7 +170,7 @@ def _tee(cmd: str, log: pathlib.Path, prefix: str, env: dict, cwd: str = "/works
     )
 
 
-def _server_env() -> dict:
+def server_env() -> dict:
     """vLLM's clean environment: none of the NGC trainer image's LD_LIBRARY_PATH, Triton or CUDA 13.2 settings."""
     return {
         "PATH": f"{VENV}/bin:/usr/local/cuda-13.0/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -186,7 +186,19 @@ def _server_env() -> dict:
     }
 
 
-def _wait_health(url: str, proc, timeout_s: float) -> None:
+def vllm_serve_command(model: str, served_name: str, max_model_len: int = 8192) -> str:
+    """The GRPO rollout server's flags (see spikes/modal_env_grpo.py) on 127.0.0.1:8000, serving ``model`` (a Hub id or
+    a checkpoint directory) as ``served_name``."""
+    return (
+        f"{VENV}/bin/python -c 'import sys; from vllm.entrypoints.cli.main import main; "
+        f'sys.argv = ["vllm", *sys.argv[1:]]; main()\' serve {model} --served-model-name {served_name} '
+        f"--host 127.0.0.1 --port 8000 --gpu-memory-utilization 0.85 --dtype auto --max-model-len {max_model_len} "
+        f"--reasoning-parser qwen3 --chat-template /workspace/{CHAT_TEMPLATE} "
+        f'--limit-mm-per-prompt \'{{"image":1,"video":0}}\' --enable-auto-tool-choice --tool-call-parser qwen3_xml'
+    )
+
+
+def wait_health(url: str, proc, timeout_s: float) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -197,6 +209,15 @@ def _wait_health(url: str, proc, timeout_s: float) -> None:
         except OSError:
             time.sleep(5)
     raise TimeoutError(f"{url}/health did not answer in {timeout_s:.0f}s")
+
+
+def stop(proc) -> None:
+    """SIGTERM to the process group of a :func:`tee` process, SIGKILL after 60 s."""
+    os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 def _image_prompt(url: str, model: str, row: dict) -> dict:
@@ -284,7 +305,7 @@ def sft(run_name: str, dataset_id: str, gpus: int, overrides: str, wandb: bool, 
     t0 = time.monotonic()
     train_cmd = f"torchrun --nproc_per_node={gpus} {out / 'sft_entry.py'} {out / 'config.yaml'} {overrides}"
     logger.info("trainer: %s", train_cmd)
-    rc = _tee(train_cmd, out / "trainer.log", "trainer", env).wait()
+    rc = tee(train_cmd, out / "trainer.log", "trainer", env).wait()
     result["trainer_returncode"] = rc
     result["train_wall_s"] = round(time.monotonic() - t0)
     for name in ("first", "think"):
@@ -305,7 +326,7 @@ def sft(run_name: str, dataset_id: str, gpus: int, overrides: str, wandb: bool, 
         f"python scripts/after_training/merge_peft_adapters.py --adapter_dir {checkpoint} --output_dir {merged}"
     )
     logger.info("merge: %s", merge_cmd)
-    rc = _tee(merge_cmd, out / "merge.log", "merge", dict(os.environ)).wait()
+    rc = tee(merge_cmd, out / "merge.log", "merge", dict(os.environ)).wait()
     result["merge_returncode"] = rc
     result["merge_wall_s"] = round(time.monotonic() - t0)
     runs.commit()
@@ -313,27 +334,16 @@ def sft(run_name: str, dataset_id: str, gpus: int, overrides: str, wandb: bool, 
         return result
     result["merged_files"] = sorted(p.name for p in merged.iterdir())
 
-    # The GRPO rollout server's flags (see spikes/modal_env_grpo.py), booted from the merged checkpoint.
-    server_cmd = (
-        f"{VENV}/bin/python -c 'import sys; from vllm.entrypoints.cli.main import main; "
-        f'sys.argv = ["vllm", *sys.argv[1:]]; main()\' serve {merged} --served-model-name {run_name} '
-        f"--host 127.0.0.1 --port 8000 --gpu-memory-utilization 0.85 --dtype auto --max-model-len 8192 "
-        f"--reasoning-parser qwen3 --chat-template /workspace/{CHAT_TEMPLATE} "
-        f'--limit-mm-per-prompt \'{{"image":1,"video":0}}\' --enable-auto-tool-choice --tool-call-parser qwen3_xml'
-    )
+    server_cmd = vllm_serve_command(str(merged), run_name)
     logger.info("server: %s", server_cmd)
-    server = _tee(server_cmd, out / "vllm.log", "vllm", _server_env(), cwd="/tmp")
+    server = tee(server_cmd, out / "vllm.log", "vllm", server_env(), cwd="/tmp")
     try:
-        _wait_health("http://127.0.0.1:8000", server, 900)
+        wait_health("http://127.0.0.1:8000", server, 900)
         row = json.loads(dataset.open().readline())
         result["serve_check"] = _image_prompt("http://127.0.0.1:8000", run_name, row)
         logger.info("serve check: %s", json.dumps(result["serve_check"])[:2000])
     finally:
-        os.killpg(server.pid, signal.SIGTERM)
-        try:
-            server.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            os.killpg(server.pid, signal.SIGKILL)
+        stop(server)
         (out / "result.json").write_text(json.dumps(result, indent=1))
         runs.commit()
     return result

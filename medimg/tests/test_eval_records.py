@@ -1,0 +1,114 @@
+import json
+
+import pytest
+
+from medimg.eval import records
+
+
+def answer(boxes: list[tuple[list[int], float]], complete: bool = True) -> str:
+    payload = {"boxes": [{"box": box, "confidence": c} for box, c in boxes], "search_complete": complete}
+    return f"Done.\n```json\n{json.dumps(payload)}\n```"
+
+
+def sample(final_response: str | None, *, tool_calls: int = 2, errored: int = 0, turns: int = 3, **extra) -> dict:
+    info = {"total_tool_calls": tool_calls, "errored_turns": list(range(errored)), "guard_refusals": 0}
+    if final_response is not None:
+        info |= {"completed": True, "final_response": final_response}
+    image_message = {
+        "role": "user",
+        "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}, {"type": "text"}],
+    }
+    return {
+        "reward": 0.5,
+        "success": False,
+        "stats": {"generations": turns, "completion_tokens": 100, "length_capped": False},
+        "trajectory": {"messages": [{"role": "system", "content": "s"}, image_message], "info": info},
+        **extra,
+    }
+
+
+def row(image: str, gold: list, case: str = "p1") -> dict:
+    return {"image": image, "case": case, "prompt": "p", "gold": gold}
+
+
+def test_a_completed_answer_becomes_scored_boxes_and_the_image_bytes_leave_the_record():
+    record = records.episode_record(row("a", [[10, 10, 20, 20]]), 0, sample(answer([([10, 10, 30, 30], 0.8)])))
+    assert record["predictions"] == [{"box": [10.0, 10.0, 30.0, 30.0], "confidence": 0.8}]
+    assert (record["completed"], record["parsed"], record["lesion"], record["turns"]) == (True, True, True, 3)
+    assert record["messages"][1]["content"][0]["image_url"]["url"] == "a"
+    assert "base64" not in json.dumps(record)
+
+
+def test_an_unparseable_or_missing_answer_predicts_nothing():
+    bad = records.episode_record(row("a", []), 0, sample("no json here"))
+    assert (bad["completed"], bad["parsed"], bad["predictions"]) == (True, False, [])
+    truncated = records.episode_record(row("a", []), 0, sample(None))
+    assert (truncated["completed"], truncated["parsed"], truncated["final_response"]) == (False, False, None)
+
+
+def test_a_failed_episode_without_a_trajectory_is_still_a_record():
+    failed = {"reward": 0.0, "success": False, "stats": {}, "error": "boom"}
+    record = records.episode_record(row("a", [[0, 0, 5, 5]]), 0, failed)
+    assert (record["predictions"], record["turns"], record["tool_calls"], record["error"]) == ([], 0, 0, "boom")
+
+
+def test_episode_summary_rates():
+    recs = [
+        records.episode_record(row("a", []), 0, sample(answer([]), tool_calls=2, errored=1, turns=2)),
+        records.episode_record(row("b", []), 0, sample(answer([([0, 0, 9, 9], 0.5)]), tool_calls=2, turns=4)),
+        records.episode_record(row("c", [[0, 0, 9, 9]]), 0, sample(answer([]), tool_calls=4, turns=6)),
+        records.episode_record(row("d", [[0, 0, 9, 9]]), 0, sample(None, tool_calls=0, turns=8)),
+    ]
+    summary = records.episode_summary(recs)
+    assert summary["answer_rate"] == 0.75
+    assert summary["parse_rate"] == 0.75
+    assert summary["mean_turns"] == 5.0
+    assert summary["tool_cell_failure_rate"] == pytest.approx(1 / 8)
+    assert summary["empty_answer_rate"]["lesion_free"] == {"episodes": 2, "parsed": 2, "rate": 0.5}
+    assert summary["empty_answer_rate"]["lesion"] == {"episodes": 2, "parsed": 1, "rate": 1.0}
+    assert summary["mean_boxes_per_answer"] == pytest.approx(1 / 3)
+
+
+def test_split_metrics_score_the_first_attempt_only():
+    gold = [[10, 10, 10, 10]]
+    hit = sample(answer([([10, 10, 20, 20], 0.9)]))
+    miss = sample(answer([([300, 300, 320, 320], 0.9)]))
+    recs = [records.episode_record(row("a", gold), 0, hit), records.episode_record(row("a", gold), 1, miss)]
+    result = records.split_metrics(recs, resamples=20)
+    assert result["images"] == 1 and result["gold_boxes"] == 1
+    assert result["metrics"]["map30"] == {"value": 1.0, "low": 1.0, "high": 1.0}
+    assert result["metrics"]["fp30"]["value"] == 0.0
+    assert result["episodes_all_attempts"]["episodes"] == 2
+
+
+MANIFEST = [
+    {"image": f"arc/dev/s{i}.png", "split": "dev", "patient_id": f"p{i % 3}", "sequence": "T2", "boxes": []}
+    for i in range(10)
+] + [{"image": "arc/train/t.png", "split": "train", "patient_id": "q", "sequence": "T1", "boxes": []}]
+
+
+def test_brain_val_reads_the_dev_split_only_with_the_training_prompt():
+    rows = records.brain_val_rows(MANIFEST, 0, 0)
+    assert len(rows) == 10 and all("/dev/" in r["image"] for r in rows)
+    assert rows[0]["prompt"] == "A T2 brain MRI slice. Find every focal lesion and give its bounding box."
+    assert rows[0]["image"].startswith("brain_v3b/slices/") and rows[0]["case"].startswith("p")
+
+
+def test_limit_draws_the_same_subset_whatever_the_manifest_order():
+    a = records.brain_val_rows(MANIFEST, 4, seed=0)
+    b = records.brain_val_rows(list(reversed(MANIFEST)), 4, seed=0)
+    assert [r["image"] for r in a] == [r["image"] for r in b] and len(a) == 4
+    assert [r["image"] for r in records.brain_val_rows(MANIFEST, 4, seed=1)] != [r["image"] for r in a]
+
+
+def test_nova_rows_cluster_by_case_and_never_show_the_caption():
+    manifest = [
+        {"image": "hf/images/case0001_001.png", "case_id": "case0001", "boxes": [[1, 2, 3, 4]], "caption": "T2"}
+    ]
+    (only,) = records.nova_rows(manifest, 0, 0)
+    assert only == {
+        "image": "nova/hf/images/case0001_001.png",
+        "case": "case0001",
+        "prompt": records.NOVA_PROMPT,
+        "gold": [[1, 2, 3, 4]],
+    }

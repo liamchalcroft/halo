@@ -1,8 +1,8 @@
 """NOVA localisation scoring (AP at IoU 0.30 and 0.50, AP averaged over 0.50:0.95, TP30/FP30, ACC50) from scored
-prediction boxes and gold boxes, and case-clustered paired bootstrap intervals for the difference of two prediction
-sets. NOVA publishes no scorer; ``DEFINITIONS`` states the one used here."""
+prediction boxes and gold boxes, and case-clustered bootstrap intervals for one prediction set's metrics and for the
+difference of two. NOVA publishes no scorer; ``DEFINITIONS`` states the one used here."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -28,7 +28,7 @@ ignored.
 
 Paired bootstrap: cases (patients) are resampled with replacement, each draw taking all of the case's images, and every
 metric is recomputed for both prediction sets on the same draw; the interval is the percentile interval of the
-difference (b - a)."""
+difference (b - a). A single set's interval is the percentile interval of the metric over the same draws."""
 
 IOU_THRESHOLDS = (0.30, *np.round(np.arange(0.50, 0.951, 0.05), 2).tolist())
 RECALL_POINTS = np.linspace(0.0, 1.0, 101)
@@ -134,6 +134,51 @@ def score(
     return score_matches(list(_match_all(predictions, gold).values()))
 
 
+def _case_resamples(
+    gold: Mapping[str, Sequence[Sequence[float]]],
+    case_of: Callable[[str], str] | Mapping[str, str],
+    resamples: int,
+    seed: int,
+) -> Iterator[list[str]]:
+    """``resamples`` draws of the cases with replacement, each as the images of its drawn cases."""
+    lookup = case_of if callable(case_of) else case_of.__getitem__
+    cases: dict[str, list[str]] = {}
+    for image in gold:
+        cases.setdefault(lookup(image), []).append(image)
+    case_images = list(cases.values())
+    rng = np.random.default_rng(seed)
+    for _ in range(resamples):
+        yield [image for c in rng.integers(0, len(case_images), len(case_images)) for image in case_images[c]]
+
+
+def bootstrap(
+    predictions: Mapping[str, Sequence[Prediction]],
+    gold: Mapping[str, Sequence[Sequence[float]]],
+    case_of: Callable[[str], str] | Mapping[str, str],
+    resamples: int = 2000,
+    confidence_level: float = 0.95,
+    seed: int = 0,
+) -> dict[str, dict[str, float]]:
+    """Per metric: ``value`` on all images and its percentile interval ``low``/``high`` over ``resamples`` case-level
+    resamples."""
+    matches = _match_all(predictions, gold)
+    point = score_matches(list(matches.values()))
+    draws = {metric: np.empty(resamples) for metric in METRICS}
+    for r, drawn in enumerate(_case_resamples(gold, case_of, resamples, seed)):
+        result = score_matches([matches[image] for image in drawn])
+        for metric in METRICS:
+            draws[metric][r] = result[metric]
+    tail = (1 - confidence_level) / 2 * 100
+    return {
+        metric: {
+            "value": point[metric],
+            "low": float(np.percentile(draws[metric], tail)),
+            "high": float(np.percentile(draws[metric], 100 - tail)),
+        }
+        for metric in METRICS
+    }
+
+
 def paired_bootstrap(
     predictions_a: Mapping[str, Sequence[Prediction]],
     predictions_b: Mapping[str, Sequence[Prediction]],
@@ -145,17 +190,10 @@ def paired_bootstrap(
 ) -> dict[str, dict[str, float]]:
     """Per metric: ``difference`` (b - a on all images) and its percentile interval ``low``/``high`` over
     ``resamples`` case-level resamples drawn alike for both sets."""
-    lookup = case_of if callable(case_of) else case_of.__getitem__
     matches_a, matches_b = _match_all(predictions_a, gold), _match_all(predictions_b, gold)
-    cases: dict[str, list[str]] = {}
-    for image in gold:
-        cases.setdefault(lookup(image), []).append(image)
-    case_images = list(cases.values())
-    rng = np.random.default_rng(seed)
     point_a, point_b = score_matches(list(matches_a.values())), score_matches(list(matches_b.values()))
     draws = {metric: np.empty(resamples) for metric in METRICS}
-    for r in range(resamples):
-        drawn = [image for c in rng.integers(0, len(case_images), len(case_images)) for image in case_images[c]]
+    for r, drawn in enumerate(_case_resamples(gold, case_of, resamples, seed)):
         a = score_matches([matches_a[image] for image in drawn])
         b = score_matches([matches_b[image] for image in drawn])
         for metric in METRICS:
