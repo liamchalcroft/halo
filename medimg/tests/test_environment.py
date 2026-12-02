@@ -247,3 +247,14 @@ def test_a_zero_turn_truncated_episode_grades_zero_with_finite_metrics(env):
     metrics = env.rollout_metrics(step.trajectory)
     assert metrics["outcome/turn_credit_mean"] == metrics["outcome/turn_credit_max"] == 0.0
     assert all(np.isfinite(value) for value in metrics.values())
+
+
+def test_only_the_turn_before_the_cap_carries_the_last_turn_notice(env):
+    env.max_turns = 3
+    cell = "print(crop_stats(140, 190, 190, 240))"
+    ids, _ = env.reset(["Report any lesions on this slice."], [row_context(True)])
+    first = env.step(ids, [""], [tool_turn(cell)])[0]
+    assert environment.LAST_TURN_NOTICE not in first.trajectory.messages[-1].content
+    second = env.step(ids, [""], [tool_turn(cell)])[0]
+    assert second.trajectory.messages[-1].content.endswith(environment.LAST_TURN_NOTICE)
+    assert not second.done

@@ -359,7 +359,13 @@ def main(
         raise SystemExit("--lesion-free-fraction must be in [0, 1)")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if stage == "test":
-        code = test_in_image.remote(["medimg/tests/test_warmstart.py", "medimg/tests/test_warmstart_isolation.py"])
+        code = test_in_image.remote(
+            [
+                "medimg/tests/test_warmstart.py",
+                "medimg/tests/test_warmstart_isolation.py",
+                "medimg/tests/test_environment.py",
+            ]
+        )
         raise SystemExit(code)
     if not run_id:
         raise SystemExit("--run-id is required: outputs land under halo-runs:/warmstart/<run-id>/")

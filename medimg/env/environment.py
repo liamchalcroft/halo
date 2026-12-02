@@ -49,6 +49,8 @@ CREDENTIAL_ENV_VARS = (
 # What the cell library needs in a Modal sandbox, pinned to the versions of Halo's lock.
 SANDBOX_PACKAGES = ("numpy==2.4.6", "scipy==1.17.1")
 
+LAST_TURN_NOTICE = "One turn left: reply now with your final JSON answer and no tool call."
+
 SYSTEM_PROMPT = f"""You are a neuroradiologist reading a single 2D brain MRI slice for focal lesions. The image is \
 {rewards.FRAME_SIZE} x {rewards.FRAME_SIZE} pixels; coordinates are pixels in that frame, origin at the top-left, x to \
 the right (columns), y down (rows).
@@ -196,7 +198,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
                 name="python",
                 description="Run Python against the slice `img` and the inspection helpers; print what you need.",
                 parameters=[ToolParameter("code", "string", "Python source to run")],
-                handler=self._run_cell,
+                handler=self._answer_cell,
             )
         )
         super().__init__(tool_registry=registry, system_prompt=system_prompt or SYSTEM_PROMPT, **kwargs)
@@ -266,6 +268,14 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         session = self._sessions.pop(episode_id, None)
         if session is not None:
             session.close()
+
+    def _answer_cell(self, code: str) -> str:
+        """The cell's observation, with a notice when the episode has one turn left: the model is never told the turn
+        cap otherwise, and an episode that runs past it scores nothing."""
+        observation = self._run_cell(code)
+        if self.active_trajectory().num_turns == self.max_turns - 1:
+            observation = f"{observation}\n\n{LAST_TURN_NOTICE}"
+        return observation
 
     def _run_cell(self, code: str) -> str:
         """Credits the regions :func:`tools.credited_regions` reads off the source that the run's log also records,
