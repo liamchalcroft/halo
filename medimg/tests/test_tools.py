@@ -400,3 +400,21 @@ def test_loop_tiling_earns_no_coverage_even_though_it_reads_everything(workdir):
 def test_failing_cell_exits_with_the_failure_status(workdir):
     outcome = run_cell(workdir, "crop_stats(140, 190, 190, 240)\n1 / 0")
     assert not outcome.ok and credit("crop_stats(140, 190, 190, 240)\n1 / 0").regions
+
+
+def test_ndarray_methods_and_printing_run_in_a_fresh_cell_process():
+    """numpy imports these methods' helpers lazily, once per process, so only a fresh interpreter exercises the guard."""
+    child = """
+import numpy as np
+from medimg.env import tools
+namespace = tools.build_namespace(np.full((480, 480), 0.5, np.float32), {"midline": 240}, lambda *a: None)
+code = "print(img.min(), img.max(), round(float(img.mean()), 2), img.std())\\nprint(img[0:1, 0:2])"
+exec(compile(code, tools.CELL_NAME, "exec"), namespace)
+"""
+    result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, check=True)
+    assert result.stdout.split("\n")[:2] == ["0.5 0.5 0.5 0.0", "[[0.5 0.5]]"]
+
+
+def test_cell_source_cannot_name_a_numpy_core_submodule():
+    assert find_forbidden_construct("import numpy._core._methods") is not None
+    assert find_forbidden_construct("from numpy._core import _methods") is not None

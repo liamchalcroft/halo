@@ -790,6 +790,10 @@ def numpy_allowlist() -> _Namespace:
 
 
 def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+    # numpy's C methods (ndarray.min, ndarray.__str__) import their helpers lazily through the calling frame's
+    # __import__, which is this one; the static guard keeps cell source from naming a numpy submodule itself.
+    if not level and name.startswith("numpy._core."):
+        return builtins.__import__(name, globals, locals, fromlist, level)
     if level or not is_import_allowed(name, tuple(fromlist or ())):
         raise ImportError(IMPORT_REFUSAL)
     return numpy_allowlist()
