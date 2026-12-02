@@ -110,6 +110,7 @@ def _stub(tok):
         # Named in the fall-back warning, whose remedy differs per engine.
         _rollout_backend="vllm",
         _rollout_routing_replay=False,
+        _vision_processor=None,
         eos_token_id=tok.eos_token_id,
         pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id,
         # gpt-oss ships model_max_length as the unset sentinel; _context_limit then reads the config.

@@ -47,6 +47,7 @@ class _DiscoveryRenderHost(AsyncRolloutMixin, TrajectoryTokenizeMixin):
     _rollout_start_callback = None
     _rollout_backend = None
     _rollout_routing_replay = False
+    _vision_processor = None
 
     def __init__(self, env, loop, tokenizer, train_on_sampled_tokens):
         self._rollout_env = env
@@ -169,6 +170,7 @@ def _make_trainer_stub(tok):
         _tokenizer=tok,
         _tools_schema=None,
         _rollout_routing_replay=False,
+        _vision_processor=None,
         async_config=types.SimpleNamespace(
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
@@ -201,6 +203,7 @@ def test_per_turn_prompt_uses_engine_ids_verbatim():
         _tokenizer=fake_tok,
         _tools_schema=None,
         _rollout_routing_replay=False,
+        _vision_processor=None,
         async_config=types.SimpleNamespace(
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
@@ -380,6 +383,7 @@ def _turns_stub():
     stub = types.SimpleNamespace(
         _warned_once=set(),
         _rollout_routing_replay=False,
+        _vision_processor=None,
         async_config=types.SimpleNamespace(
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
@@ -406,9 +410,8 @@ def test_old_logps_aligned_1to1_with_sampled_ids():
     rows = _turns_stub()._tokenize_trajectory_turns(RolloutResult(prompt="q", trajectory=traj))
 
     assert len(rows) == 2
-    for (_, comp, mask, old, _routing, _negative_only, _candidates), ids, lps in zip(
-        rows, [[10, 11, 12], [20, 21]], [[-0.1, -0.2, -0.3], [-0.4, -0.5]], strict=True
-    ):
+    for row, ids, lps in zip(rows, [[10, 11, 12], [20, 21]], [[-0.1, -0.2, -0.3], [-0.4, -0.5]], strict=True):
+        comp, old = row.completion_ids, row.sampling_logps
         assert comp.tolist() == ids
         assert old is not None and old.dtype == torch.float32
         assert old.shape == comp.shape, "old_logps must be 1:1 with completion ids"
@@ -447,6 +450,7 @@ def _render_stub(render):
     stub = types.SimpleNamespace(
         _warned_once=set(),
         _rollout_routing_replay=False,
+        _vision_processor=None,
         _rollout_backend="vllm",
         _batch_errors=BatchBuildFence(),
         async_config=types.SimpleNamespace(

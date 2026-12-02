@@ -113,7 +113,7 @@ def test_no_stop_tokens_configured_stays_none():
 
 
 def _prompt_host():
-    host = types.SimpleNamespace(_batch_errors=BatchBuildFence(), _group_random_effort=False)
+    host = types.SimpleNamespace(_batch_errors=BatchBuildFence(), _group_random_effort=False, _vision_processor=None)
     return host
 
 

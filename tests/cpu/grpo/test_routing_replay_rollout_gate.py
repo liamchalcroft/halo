@@ -55,6 +55,7 @@ def _host():
     """The real per-turn tokenizer, gate and raise. Single-process, so the fence's ``reject`` raises directly."""
     host = types.SimpleNamespace(
         _rollout_routing_replay=True,
+        _vision_processor=None,
         _routing_injector=RoutingReplayInjector(
             [BareEPLayer(top_k=TOP_K, num_experts=EXPERTS) for _ in EP_LAYER_INDICES],
             engine_layers=ENGINE_LAYERS,
@@ -82,6 +83,7 @@ def _host():
         "_admit_row",
         "_sampled_turn_row",
         "_stack_rows",
+        "_stack_vision_inputs",
         "_assemble_rollout_routing",
         "_rollout_routing_with_coverage",
     ):

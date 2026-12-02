@@ -49,6 +49,7 @@ class _Host(AsyncRolloutMixin, StepBatchMixin, RolloutMetricsMixin, Checkpointin
     _collect_and_score_rollouts = _T._collect_and_score_rollouts
     _phase_timers = PhaseTimedMixin._phase_timers
     _tool_call_watch = None
+    _vision_processor = None
     _tokenizer = None  # read only for thinking text, which the stub rollouts carry none of
     _extract_prompts_and_contexts = _T._extract_prompts_and_contexts
     eval_split_rows = _T.eval_split_rows

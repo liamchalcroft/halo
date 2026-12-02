@@ -50,8 +50,10 @@ def _host(k: int | None = K):
         _is_correction=False,
         async_config=types.SimpleNamespace(score_centering_top_k=k),
         _batch_errors=BatchBuildFence(),
+        _vision_processor=None,
     )
     host._record_rows_without_candidates = types.MethodType(Trainer._record_rows_without_candidates, host)
+    host._stack_vision_inputs = types.MethodType(Trainer._stack_vision_inputs, host)
     return host
 
 
@@ -138,6 +140,7 @@ def test_a_per_turn_row_carries_its_messages_candidates_and_a_missing_capture_is
         _tokenizer=tokenizer,
         _tools_schema=None,
         _rollout_routing_replay=False,
+        _vision_processor=None,
         async_config=types.SimpleNamespace(
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=K
         ),
