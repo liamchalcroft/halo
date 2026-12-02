@@ -22,6 +22,9 @@ WHITECIRCLE_API_KEY=wc-... halo launch grpo/online examples/grpo/online/whitecir
 This recipe trains Qwen3-4B on GSM8K with a vLLM server started as in [Online GRPO](../online.md); set its
 `environment_id` first. `halo run create-whitecircle-policies` creates the policies of a JSON file in an environment
 and prints the matching `rewards:` block; `human-docs/cookbooks/halo-whitecircle-cookbook.md` walks through a full run.
+A policy in the file may carry `event_selector_list` (`[{"type": "tool", "field": "arguments"}]`), which limits it to
+those event types and fields; without one it checks every event. A rerun replaces the tool's own policy whose
+selectors changed, as it does one whose rules changed.
 
 The tool attaches policies through one condition, `halo-grpo`, shared by every environment it has run for. Each run
 makes that condition select exactly the file's policies and adds the environment to it, so running it for a second

@@ -6,6 +6,8 @@ A set is a list of policies, each a separate verdict, or a checklist: one judgme
 and whose confidence is the fraction of items hit. Each item becomes a policy named under the checklist
 (``Defensive handling · Unvalidated request input``) with the checklist's shared ``allowed_content`` added to its own,
 and its term lists them as ``checklist:``. The judge reads a policy's name, so an item's name states what it checks.
+A policy's optional ``event_selector_list`` (``[{"type": "tool", "field": "arguments"}]``) limits it to those events;
+without one it checks every event.
 
     WHITECIRCLE_API_KEY=wc-... halo run create-whitecircle-policies \\
         --environment-id <id> --policies examples/grpo/online/whitecircle/policies.json
@@ -28,7 +30,7 @@ from halo.rewards.scorers.whitecircle import API_KEY_VARIABLE, require_whitecirc
 from halo.rewards.terms import WhiteCircleRegion
 
 if TYPE_CHECKING:
-    from whitecircle import Rule, WhiteCircle
+    from whitecircle import EventSelector, Rule, WhiteCircle
 
 CONDITION_NAME = "halo-grpo"
 
@@ -50,6 +52,11 @@ def _rules(spec: dict) -> list[Rule]:
     ]
 
 
+def _selectors(spec: dict) -> list[EventSelector]:
+    selector_cls = require_whitecircle().EventSelector
+    return [selector_cls(**selector) for selector in spec.get("event_selector_list", [])]
+
+
 def _rule_texts(rules: Sequence[Rule]) -> list[tuple[str, str]]:
     return sorted(
         (kind, text)
@@ -57,6 +64,10 @@ def _rule_texts(rules: Sequence[Rule]) -> list[tuple[str, str]]:
         for kind in ("flagged_content", "allowed_content")
         if (text := getattr(rule, kind))
     )
+
+
+def _selector_keys(selectors: Sequence[EventSelector]) -> list[tuple[str, str, str]]:
+    return sorted((s.type, s.field or "", s.kind or "") for s in selectors)
 
 
 def plan_sync(client: WhiteCircle, specs: list[dict], existing: dict[str, str], owned: set[str]) -> SyncPlan:
@@ -69,8 +80,10 @@ def plan_sync(client: WhiteCircle, specs: list[dict], existing: dict[str, str], 
         policy_id = existing.get(name)
         if policy_id is None:
             continue
-        current = client.policies.get(policy_id).rules
-        if _rule_texts(current) == _rule_texts(_rules(spec)):
+        current = client.policies.get(policy_id)
+        if _rule_texts(current.rules) == _rule_texts(_rules(spec)) and _selector_keys(
+            current.event_selector_list
+        ) == _selector_keys(_selectors(spec)):
             reused[name] = policy_id
         elif policy_id in owned:
             replaced[name] = policy_id
@@ -92,8 +105,8 @@ def policy_specs(entry: list[dict] | dict) -> list[dict]:
     shared = entry.get("allowed_content", [])
     return [
         {
+            **item,
             "name": f"{entry['checklist']} · {item['name']}",
-            "flagged_content": item["flagged_content"],
             "allowed_content": [*item.get("allowed_content", []), *shared],
         }
         for item in entry["items"]
@@ -134,6 +147,7 @@ def sync(
                 name=spec["name"],
                 rules=_rules(spec),
                 content_type="any",
+                event_selector_list=_selectors(spec) or None,
                 applies_to="output",
                 mode="prod",
             )
@@ -155,8 +169,9 @@ def main() -> None:
     parser.add_argument(
         "--policies",
         required=True,
-        help="JSON mapping each set's name to its policies (name, flagged_content, allowed_content) or to a checklist "
-        "(checklist, allowed_content, items of name, flagged_content, allowed_content)",
+        help="JSON mapping each set's name to its policies (name, flagged_content, allowed_content, optional "
+        "event_selector_list) or to a checklist (checklist, allowed_content, items of name, flagged_content, "
+        "allowed_content, optional event_selector_list)",
     )
     regions = [region.value for region in WhiteCircleRegion]
     parser.add_argument("--region", default=WhiteCircleRegion.US.value, choices=regions, help="API region")

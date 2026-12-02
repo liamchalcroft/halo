@@ -421,7 +421,7 @@ class _PolicyApi:
             "name": policy["name"],
             "rules": policy["rules"],
             "content_type": "any",
-            "event_selector_list": [],
+            "event_selector_list": policy.get("event_selector_list", []),
             "role_list": [],
             "applies_to": "output",
             "mode": "prod",
@@ -466,7 +466,11 @@ class _PolicyApi:
                     response = httpx2.Response(500, json={"error": "create failed"})
                 else:
                     policy_id = f"new_{len(self.policies)}"
-                    self.policies[policy_id] = {"name": body["name"], "rules": body["rules"]}
+                    self.policies[policy_id] = {
+                        "name": body["name"],
+                        "rules": body["rules"],
+                        "event_selector_list": body.get("event_selector_list", []),
+                    }
                     response = httpx2.Response(200, json=self._policy_json(policy_id, self.policies[policy_id]))
             elif path == "/api/condition/update":
                 condition = next(c for c in self.conditions if c["id"] == body["id"])
@@ -570,6 +574,19 @@ def test_a_dry_run_reports_the_plan_and_writes_nothing():
         plan = sync(api.client, "env_a", _SETS, dry_run=True)
     assert plan == SyncPlan({"Command injection": "p_cmd"}, {"SQL injection": "p_sql"}, ("Leaked secrets",))
     assert api.writes == []
+
+
+def test_event_selectors_reach_the_policy_and_a_changed_selector_replaces_it():
+    tool_args = [{"type": "tool", "field": "arguments"}]
+    sets = {"sandbox": [{"name": "Probing", "flagged_content": ["P"], "event_selector_list": tool_args}]}
+    with _PolicyApi({"p_probe": _policy("Probing", "P")}, [_halo_condition("p_probe")]) as api:
+        ids = sync(api.client, "env_a", sets, dry_run=False)
+    [(path, body)] = [write for write in api.writes if write[0] == "/api/policy/create"]
+    assert body["event_selector_list"] == tool_args
+    assert "p_probe" not in api.policies and ids == {"sandbox": [next(iter(api.policies))]}
+    with _PolicyApi({"p_probe": {**_policy("Probing", "P"), "event_selector_list": tool_args}}, []) as api:
+        plan = sync(api.client, "env_a", sets, dry_run=True)
+    assert plan == SyncPlan({"Probing": "p_probe"}, {}, ())
 
 
 @pytest.mark.parametrize(
