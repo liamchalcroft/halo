@@ -1,16 +1,20 @@
 """The localiser eval's per-episode prediction records and their aggregation: the NOVA metrics with case-clustered
-intervals, the episode statistics (answer and parse rates, turns, failed cells, empty answers) and the run's validity
-(no episode ended on a generation, request or episode error)."""
+intervals, the episode statistics (answer and parse rates, turns, failed cells, empty answers, context overflows) and
+the run's validity (no episode ended on a generation, request or episode error)."""
 
 import json
+import re
 from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
+from halo.environments.rollouts.episode_loop import is_context_overflow
 from medimg.env.rewards import parse_answer
 from medimg.eval import nova_scorer
 
+# The status an OpenAI client error's description carries (``describe_exception``).
+_STATUS = re.compile(r"Error code: (\d{3})")
 # Off, and sent so the engine never fills them from the checkpoint's generation_config.json.
 PENALTIES_OFF = {"presence_penalty": 0.0, "frequency_penalty": 0.0}
 
@@ -90,6 +94,14 @@ def episode_record(row: dict[str, Any], seed: int, sample: dict[str, Any]) -> di
     }
 
 
+def overflowed(record: dict[str, Any]) -> bool:
+    """Whether the episode's own transcript outgrew the served context: it ends unanswered, as it would in training,
+    and is the model's doing, not a lost request."""
+    error = record["request_error"] or ""
+    status = _STATUS.search(error)
+    return status is not None and is_context_overflow(int(status.group(1)), error)
+
+
 def _rate(numerator: float, denominator: float) -> float | None:
     return numerator / denominator if denominator else None
 
@@ -97,7 +109,9 @@ def _rate(numerator: float, denominator: float) -> float | None:
 def episode_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Episode statistics over ``records``. ``answer_rate``: episodes that ended in a final answer within the turn
     cap; ``parse_rate``: episodes whose final answer parses; ``tool_cell_failure_rate``: failed or refused cells over
-    tool calls; ``empty_answer_rate``: parsed answers listing no box, on lesion-free and on lesion slices."""
+    tool calls; ``empty_answer_rate``: parsed answers listing no box, on lesion-free and on lesion slices;
+    ``context_overflows``: episodes whose transcript outgrew the context; ``generation_errors``: episodes a lost
+    generation or request ended otherwise (a timeout past every retry, a driver fault)."""
     n = len(records)
     calls = sum(r["tool_calls"] for r in records)
     empty = {}
@@ -120,7 +134,11 @@ def episode_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "mean_boxes_per_answer": _rate(sum(len(r["predictions"]) for r in records), sum(r["parsed"] for r in records)),
         "empty_answer_rate": empty,
         "episode_errors": sum(r["error"] is not None for r in records),
-        "generation_errors": sum(r["generation_error"] is not None or r["request_error"] is not None for r in records),
+        "context_overflows": sum(overflowed(r) for r in records),
+        "generation_errors": sum(
+            r["generation_error"] is not None or (r["request_error"] is not None and not overflowed(r))
+            for r in records
+        ),
     }
 
 
@@ -132,7 +150,8 @@ def validity(records: Sequence[dict[str, Any]], request_timeouts: int, limits: d
         "episode_errors": summary["episode_errors"],
         "request_timeouts": request_timeouts,
     }
-    return {"valid": all(counts[name] <= limits[f"max_{name}"] for name in counts), **counts}
+    valid = all(counts[name] <= limits[f"max_{name}"] for name in counts)
+    return {"valid": valid, **counts, "context_overflows": summary["context_overflows"]}
 
 
 def split_metrics(

@@ -2,6 +2,8 @@ import json
 
 import pytest
 
+pytest.importorskip("halo.environments.rollouts.episode_loop", reason="needs the Halo image")
+
 from medimg.eval import records
 
 
@@ -81,9 +83,24 @@ def test_an_episode_a_lost_request_ended_is_a_generation_error_and_the_run_is_in
         "generation_errors": 1,
         "episode_errors": 0,
         "request_timeouts": 0,
+        "context_overflows": 0,
     }
     assert records.validity(recs[1:], 0, limits)["valid"]
     assert not records.validity(recs[1:], 1, limits)["valid"]
+
+
+def test_an_episode_that_outgrew_the_context_ends_unanswered_and_leaves_the_run_valid():
+    overflow = sample(None)
+    overflow["trajectory"]["info"]["error"] = (
+        "BadRequestError: Error code: 400 - {'error': {'message': \"This model's maximum context length is 16384 "
+        "tokens. However, your prompt contains at least 16385 input tokens\", 'code': 400}}"
+    )
+    record = records.episode_record(row("a", []), 0, overflow)
+    assert records.overflowed(record) and not record["parsed"]
+    summary = records.episode_summary([record])
+    assert (summary["context_overflows"], summary["generation_errors"]) == (1, 0)
+    limits = {"max_generation_errors": 0, "max_episode_errors": 0, "max_request_timeouts": 0}
+    assert records.validity([record], 0, limits)["valid"]
 
 
 def test_a_driver_fault_counts_as_a_generation_error():

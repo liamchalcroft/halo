@@ -190,6 +190,8 @@ def evaluate(
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[eval] %(asctime)s %(message)s", force=True)
+    # Importing Halo sets the root logger to WARNING; this module's lines (the summary among them) stay at INFO.
+    logger.setLevel(logging.INFO)
     credentials.reexec_without_credentials(__spec__.name)
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--model", required=True, help="a public Hub model id (repo[@revision]) or a local directory")

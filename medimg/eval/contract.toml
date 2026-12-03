@@ -55,7 +55,9 @@ bootstrap_seed = 0
 
 [validity]
 # A run with any of these above zero is invalid: the eval writes its metrics labelled invalid and exits non-zero.
-max_generation_errors = 0   # episodes ended by a lost generation or request (timeouts, context overflow, driver faults)
+# Episodes a lost generation or request ended (a timeout past every retry, a driver fault). An episode whose transcript
+# outgrows max_model_len ends unanswered, as it would in training: the model's doing, counted as context_overflows.
+max_generation_errors = 0
 max_episode_errors = 0      # episodes that raised or graded without signal
 max_request_timeouts = 0    # client-side request timeouts, retried or not
 
