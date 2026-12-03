@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image
 
 from halo.config_validation import require_bool, require_finite
+from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY
 from halo.env import env_str
 from halo.environments.episodes.episode_keys import (
     COMPLETED_KEY,
@@ -33,7 +34,7 @@ from halo.environments.sandbox.modal_sandbox import require_modal
 from halo.environments.sandbox.repl import format_sandbox_repl_output
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
 from medimg.credentials import CREDENTIAL_ENV_VARS
-from medimg.env import rewards, tools
+from medimg.env import epistemic, rewards, tools
 from medimg.env.confined_sandbox import ConfinedCellSandbox
 
 logger = logging.getLogger(__name__)
@@ -261,6 +262,8 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         metrics = super().rollout_metrics(trajectory)
         for name, value in trajectory.info.get("localiser_metrics", {}).items():
             metrics[SOLVE_RATE_KEY if name == "solve_rate" else f"outcome/{name}"] = value
+        for name, value in trajectory.info.get("epistemic_metrics", {}).items():
+            metrics[f"epistemic/{name}"] = value
         return metrics
 
     async def settle_async(self, episode_ids: list[int]) -> None:
@@ -415,6 +418,9 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             "tokens": tokens,
             "weights": None if None in tokens else rewards.token_weights(credit, tokens),
         }
+        hints = epistemic.epistemic_hints(gold, anatomy, epistemic.turn_evidence(trajectory.info, len(assistant)))
+        trajectory.info[EPISTEMIC_HINTS_KEY] = hints
+        trajectory.info["epistemic_metrics"] = epistemic.hint_shares(hints["evidence"])
         trajectory.info["localiser_metrics"] = {
             **score.metrics,
             **{
