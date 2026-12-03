@@ -1,7 +1,8 @@
 # Environmental GRPO with the epistemically-gated OPD term on arm B: the warm-started Qwen3.5-4B on brain_localiser,
 # R = 0.98 O + 0.02 E, MaxRL advantages, plus beta(k) times the reverse KL of each hinted turn from the same policy
-# reading its hint (agent-docs/training-methods/async-grpo/objective.md#epistemic-opd-term). `evidence` hints a turn
-# with the gold boxes of the lesions earlier tool calls brought to light; the controls are CLI overrides:
+# reading its hint (agent-docs/training-methods/async-grpo/objective.md#epistemic-opd-term). `evidence` hints the
+# answer turn alone, with the gold boxes of the lesions earlier tool calls brought to light; the controls are CLI
+# overrides:
 #   --epistemic_gate_mode=all_turns   every gold box on every turn (the unconditional clairvoyant teacher)
 #   --epistemic_gate_mode=off --sdpg_beta_base=0.5   plain MaxRL arm B (no teacher pass; off refuses a non-default beta)
 # Full fine-tune; the -lora sibling trains r32 adapters. Pilot rollout caps (training only; evals keep their own

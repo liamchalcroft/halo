@@ -404,13 +404,14 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             calibration_weight=self.calibration_weight,
         )
         assistant = [m for m in trajectory.messages if m.role == "assistant"]
+        answer_turn = len(assistant) - 1 if completed else None
         credit = rewards.turn_credit(
             len(assistant),
             inspections,
             set(trajectory.info["errored_turns"]),
             gold,
             anatomy,
-            len(assistant) - 1 if completed else None,
+            answer_turn,
         )
         tokens = [None if m.token_ids is None else len(m.token_ids) for m in assistant]
         trajectory.info["turn_credit"] = {
@@ -418,7 +419,9 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             "tokens": tokens,
             "weights": None if None in tokens else rewards.token_weights(credit, tokens),
         }
-        hints = epistemic.epistemic_hints(gold, anatomy, epistemic.turn_evidence(trajectory.info, len(assistant)))
+        hints = epistemic.epistemic_hints(
+            gold, anatomy, epistemic.turn_evidence(trajectory.info, len(assistant)), answer_turn
+        )
         trajectory.info[EPISTEMIC_HINTS_KEY] = hints
         trajectory.info["epistemic_metrics"] = epistemic.hint_shares(hints["evidence"])
         trajectory.info["localiser_metrics"] = {

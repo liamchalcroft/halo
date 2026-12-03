@@ -1,7 +1,8 @@
 # Environmental GRPO with the epistemically-gated OPD term on arm B: the warm-started Qwen3.5-4B on brain_localiser,
 # R = 0.98 O + 0.02 E, MaxRL advantages, plus beta(k) times the reverse KL of each hinted turn from the same policy
-# reading its hint (agent-docs/training-methods/async-grpo/objective.md#epistemic-opd-term). `evidence` hints a turn
-# with the gold boxes of the lesions earlier tool calls brought to light; the controls are CLI overrides:
+# reading its hint (agent-docs/training-methods/async-grpo/objective.md#epistemic-opd-term). `evidence` hints the
+# answer turn alone, with the gold boxes of the lesions earlier tool calls brought to light; the controls are CLI
+# overrides:
 #   --epistemic_gate_mode=all_turns   every gold box on every turn (the unconditional clairvoyant teacher)
 #   --epistemic_gate_mode=off --sdpg_beta_base=0.5   plain MaxRL arm B (no teacher pass; off refuses a non-default beta)
 # r32 LoRA on the language model's attention, gated-delta-net and MLP projections (the vision tower spells `qkv`/`proj`
@@ -43,8 +44,8 @@ rewards:
 # --- Rollouts ---
 rollout_server_url: "http://127.0.0.1:8000"
 rollout_connection_timeout: 600.0
-# One actor per rollout: a step's 32 episodes run in one wave.
-rollout_actor_budget: 32
+# One actor per rollout: a step's 16 episodes run in one wave.
+rollout_actor_budget: 16
 rollout_temperature: 1.0
 rollout_max_tokens: 1536
 rollout_max_thinking_tokens: 1024
@@ -61,8 +62,8 @@ test_size: 0.01
 images_field: image
 context_fields: [boxes]
 
-# --- GRPO (4 prompts x 8 generations per step: 1 row x 32 accumulation steps = 32 completions) ---
-num_generations: 8
+# --- GRPO (4 prompts x 4 generations per step: 1 row x 16 accumulation steps = 16 completions) ---
+num_generations: 4
 beta: 0.0
 scale_rewards: none
 use_maxrl: true
@@ -73,8 +74,10 @@ use_chunked_grpo_logprobs: true
 epistemic_gate_mode: evidence
 sdpg_beta_base: 0.15
 
+# 1 row per micro-batch: the chunked log-probs forward one row per backbone call only there, so a larger batch pays
+# every row at its widest row's width.
 per_device_train_batch_size: 1
-gradient_accumulation_steps: 32
+gradient_accumulation_steps: 16
 learning_rate: 2.0e-05
 lr_scheduler_type: constant
 warmup_steps: 0

@@ -1,7 +1,7 @@
 """The epistemic gate and hint of the localiser's OPD term, per assistant turn: which gold lesions the earlier turns'
-executed tool calls brought to light, and the privileged note the hinted teacher reads before the turn. Pure functions
-over the gold boxes, the slice's anatomy and what each turn's calls returned; the environment writes their output as
-``trajectory.info[EPISTEMIC_HINTS_KEY]``, one list per gate mode."""
+executed tool calls brought to light, and the privileged note the hinted teacher reads before the answer turn. Pure
+functions over the gold boxes, the slice's anatomy and what each turn's calls returned; the environment writes their
+output as ``trajectory.info[EPISTEMIC_HINTS_KEY]``, one list per gate mode."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -89,39 +89,42 @@ def clairvoyant_hint(gold: np.ndarray) -> str:
     )
 
 
-def evidence_hints(gold: np.ndarray, anatomy: rewards.Anatomy, turns: Sequence[TurnEvidence]) -> list[str | None]:
-    """Per turn ``t``: on a slice with lesions, the gold boxes of the lesions a focal box of turns ``< t`` found
-    (inspected, or returned by a region-listing helper), ``None`` while none is found; on a lesion-free slice the
-    negative hint once turns ``< t`` examined both hemispheres (:func:`rewards.is_bilaterally_examined`). Turn 0 has
-    no earlier turn, so it is never hinted."""
-    hints: list[str | None] = []
-    found: set[int] = set()
-    focal: list[Box] = []
-    bilateral_global = False
-    for turn in turns:
-        if len(gold):
-            hints.append(evidence_hint(gold, found) if found else None)
-        else:
-            examined = rewards.is_bilaterally_examined(
-                anatomy, np.asarray(focal, float).reshape(-1, 4), bilateral_global
+def evidence_hints(
+    gold: np.ndarray, anatomy: rewards.Anatomy, turns: Sequence[TurnEvidence], answer_turn: int | None
+) -> list[str | None]:
+    """Per turn, ``None`` except on ``answer_turn`` (``None`` when the episode never answered): there, on a slice with
+    lesions, the gold boxes of the lesions a focal box of the earlier turns found (inspected, or returned by a
+    region-listing helper), ``None`` while none is found; on a lesion-free slice the negative hint once the earlier
+    turns examined both hemispheres (:func:`rewards.is_bilaterally_examined`). A search turn is never hinted: a teacher
+    told what the search found prefers answering to the next tool call, and distilling toward it removes the search."""
+    hints: list[str | None] = [None] * len(turns)
+    if answer_turn is None:
+        return hints
+    earlier = turns[:answer_turn]
+    if len(gold):
+        found: set[int] = set()
+        for turn in earlier:
+            found |= found_lesions(
+                gold, [box for box in (*turn.inspected, *turn.returned) if rewards.is_focal(box, anatomy)]
             )
-            hints.append(_closed(EXAMINED_NEGATIVE_HINT) if examined else None)
-        inspected = [box for box in turn.inspected if rewards.is_focal(box, anatomy)]
-        returned = [box for box in turn.returned if rewards.is_focal(box, anatomy)]
-        found |= found_lesions(gold, inspected + returned)
-        focal += inspected
-        bilateral_global |= turn.bilateral_global
+        hints[answer_turn] = evidence_hint(gold, found) if found else None
+    else:
+        focal = [box for turn in earlier for box in turn.inspected if rewards.is_focal(box, anatomy)]
+        examined = rewards.is_bilaterally_examined(
+            anatomy, np.asarray(focal, float).reshape(-1, 4), any(turn.bilateral_global for turn in earlier)
+        )
+        hints[answer_turn] = _closed(EXAMINED_NEGATIVE_HINT) if examined else None
     return hints
 
 
 def epistemic_hints(
-    gold: np.ndarray, anatomy: rewards.Anatomy, turns: Sequence[TurnEvidence]
+    gold: np.ndarray, anatomy: rewards.Anatomy, turns: Sequence[TurnEvidence], answer_turn: int | None
 ) -> dict[str, list[str | None]]:
     """One hint list per mode of :data:`HINTED_MODES`, one entry per assistant turn: ``evidence``
-    (:func:`evidence_hints`) and ``all_turns`` (:func:`clairvoyant_hint` on every turn, the first included: the
-    unconditional privileged teacher)."""
+    (:func:`evidence_hints`, the answer turn alone) and ``all_turns`` (:func:`clairvoyant_hint` on every turn, the
+    first included: the unconditional privileged teacher)."""
     return {
-        "evidence": evidence_hints(gold, anatomy, turns),
+        "evidence": evidence_hints(gold, anatomy, turns, answer_turn),
         "all_turns": [clairvoyant_hint(gold)] * len(turns),
     }
 

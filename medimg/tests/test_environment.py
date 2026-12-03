@@ -250,9 +250,10 @@ def test_returned_regions_and_bilateral_turns_are_recorded_per_turn(env):
     assert info["inspections"] == []
 
 
-def test_each_assistant_turn_gets_its_epistemic_hint_from_the_earlier_turns_calls(env):
-    """The lesion is found by turn 0's returned region, so turn 1 on is hinted with its box under ``evidence``; the
-    clairvoyant control hints every turn, and a lesion-free slice is hinted once both sides were compared."""
+def test_the_answer_turn_gets_its_epistemic_hint_from_the_earlier_turns_calls(env):
+    """The lesion is found by turn 0's returned region, so the answer turn alone is hinted with its box under
+    ``evidence``; the clairvoyant control hints every turn, and a lesion-free answer is hinted once both sides were
+    compared."""
     turns = [
         ("", tool_turn("print(threshold_regions(0.97, 1.0, min_area=50))")),
         ("", tool_turn("print(crop_stats(10, 10, 40, 40))")),
@@ -262,10 +263,10 @@ def test_each_assistant_turn_gets_its_epistemic_hint_from_the_earlier_turns_call
     hints = step.trajectory.info[EPISTEMIC_HINTS_KEY]
     found = epistemic.evidence_hint(np.array([LESION], float), {0})
     assert "[150, 200, 180, 230]" in found and found.endswith(epistemic.NON_DISCLOSURE_NOTICE)
-    assert hints["evidence"] == [None, found, found]
+    assert hints["evidence"] == [None, None, found]
     assert hints["all_turns"] == [epistemic.clairvoyant_hint(np.array([LESION], float))] * 3
     metrics = env.rollout_metrics(step.trajectory)
-    assert metrics["epistemic/gated_turns_complete_frac"] == pytest.approx(2 / 3)
+    assert metrics["epistemic/gated_turns_complete_frac"] == pytest.approx(1 / 3)
     assert metrics["epistemic/gated_turns_partial_frac"] == 0.0
     negative = [("", tool_turn("symmetry_diff()")), (answer([]), {"token_ids": [0] * 3})]
     hints = run_episode(env, negative, lesion=False)[1].trajectory.info[EPISTEMIC_HINTS_KEY]
