@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 import json
 import logging
+import os
 import pathlib
 
 from medimg import hf_jobs
@@ -54,6 +55,8 @@ def run_job() -> None:
         _fetch_inputs(cfg, model)
         vllm_env.result()
     out = pathlib.Path("/runs", spec["run_name"])
+    # The trainer inherits this process's environment; the vLLM server's is built clean (vllm_server.server_env).
+    os.environ.update(hf_jobs.modal_secret_env(spec["modal_secret_env"]))
     try:
         result = run_colocated(
             out,
@@ -77,6 +80,14 @@ def run_job() -> None:
 
 
 # ---- On the launching host ----
+
+
+def _modal_secret_env(arg: str) -> dict[str, list[str]]:
+    """``secret=VAR+VAR,secret=VAR`` as ``{secret: [VAR, ...]}``."""
+    pairs = [item.split("=", 1) for item in arg.split(",") if item]
+    if any(len(pair) != 2 or not pair[1] for pair in pairs):
+        raise SystemExit(f"--modal-secret-env {arg!r}: expected secret=VAR[+VAR],...")
+    return {secret: variables.split("+") for secret, variables in pairs}
 
 
 def submit(args: argparse.Namespace) -> None:
@@ -116,6 +127,7 @@ def submit(args: argparse.Namespace) -> None:
         "chat_template": args.chat_template,
         "extra_env": extra_env,
         "wandb": bool(wandb_key),
+        "modal_secret_env": _modal_secret_env(args.modal_secret_env),
     }
     hf_jobs.submit(
         name=args.run_name,
@@ -147,6 +159,12 @@ def main() -> None:
     parser.add_argument("--chat-template", default=CHAT_TEMPLATE)
     parser.add_argument("--extra-env", default="", help="KEY=VALUE,... for the trainer (NCCL_/VLLM_ ones reach vLLM)")
     parser.add_argument("--secrets", default="", help="comma-separated local environment variables to forward")
+    parser.add_argument(
+        "--modal-secret-env",
+        default="",
+        help="secret=VAR[+VAR],...: variables the job reads from Modal secrets for the trainer, e.g. "
+        "whitecircle-halo=WHITECIRCLE_API_KEY (arm C without the key on this host)",
+    )
     parser.add_argument("--no-wandb", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="print the job spec and commands, submit nothing")
     args = parser.parse_args()

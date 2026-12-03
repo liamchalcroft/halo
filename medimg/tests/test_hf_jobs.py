@@ -10,6 +10,7 @@ import pytest
 
 from medimg import hf_jobs
 from medimg.eval import eval_run, hf_eval
+from medimg.rl.hf_jobs_grpo import _modal_secret_env
 from medimg.warmstart import export, hf_sft, hf_teacher, run_options, sft_run
 from medimg.warmstart.teacher import CHAT_TEACHERS
 
@@ -190,3 +191,18 @@ def test_an_export_rows_images_are_its_image_parts():
         ]
     }
     assert sft_run.row_images(row) == ["/data/brain_v3b/slices/c/1.png"]
+
+
+def test_modal_secret_env_argument_maps_each_secret_to_its_variables():
+    assert _modal_secret_env("") == {}
+    assert _modal_secret_env("whitecircle-halo=WHITECIRCLE_API_KEY,a=X+Y") == {
+        "whitecircle-halo": ["WHITECIRCLE_API_KEY"],
+        "a": ["X", "Y"],
+    }
+    for bad in ("whitecircle-halo", "whitecircle-halo="):
+        with pytest.raises(SystemExit, match="expected secret=VAR"):
+            _modal_secret_env(bad)
+
+
+def test_no_modal_secrets_reads_nothing():
+    assert hf_jobs.modal_secret_env({}) == {}

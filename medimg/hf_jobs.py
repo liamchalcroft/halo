@@ -163,6 +163,31 @@ def start_job(stop_pattern: str | None) -> dict:
     return spec
 
 
+def modal_secret_env(secrets: dict[str, list[str]]) -> dict[str, str]:
+    """The named variables of each Modal secret (``{secret: [variable, ...]}``), read by a throwaway Modal function
+    and returned to this process only: nothing is printed or written. Raises if a secret lacks a named variable."""
+    if not secrets:
+        return {}
+    import modal  # noqa: PLC0415  installed by the job's bootstrap, not on the launching host
+
+    def read(wanted: list[str]) -> dict[str, str]:
+        missing = [v for v in wanted if v not in os.environ]
+        if missing:
+            raise KeyError(f"the Modal secrets lack {', '.join(missing)}")
+        return {v: os.environ[v] for v in wanted}
+
+    app = modal.App("halo-hf-job-secrets")
+    fn = app.function(
+        image=modal.Image.debian_slim(python_version="3.12"),
+        secrets=[modal.Secret.from_name(name) for name in secrets],
+        serialized=True,
+    )(read)
+    with app.run():
+        values = fn.remote([v for variables in secrets.values() for v in variables])
+    logger.info("read %s from Modal secrets %s", ", ".join(sorted(values)), ", ".join(secrets))
+    return values
+
+
 # ---- On the launching host ----
 
 
