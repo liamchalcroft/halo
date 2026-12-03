@@ -31,10 +31,6 @@ MODES = {"tools": [], "no_tools": ["--no-tools"]}
 STAGING = "/runs/eval-staging"
 
 
-def _on_volume(reference: str) -> bool:
-    return reference.startswith(tuple(f"{root}/" for root in hf_jobs.VOLUMES))
-
-
 def _eval_argv(spec: dict, run: dict, seal: pathlib.Path | None) -> list[str]:
     return [
         sys.executable,
@@ -107,7 +103,7 @@ def run_job() -> None:
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         vllm_env = pool.submit(hf_jobs.install_vllm_env)
         for reference in sorted({spec["eval_set"], *(run["model"] for run in spec["runs"])}):
-            if _on_volume(reference):
+            if hf_jobs.on_volume(reference):
                 logger.info("fetching %s", reference)
                 hf_jobs.fetch(reference)
         if spec["final"]:
@@ -124,17 +120,6 @@ def run_job() -> None:
     logger.info("exit codes: %s", json.dumps(codes))
     if any(codes.values()):
         sys.exit(1)
-
-
-def _commit() -> str:
-    """The commit the shipped tree is: ``HALO_EVAL_COMMIT`` when it was exported from one, else HEAD (``+dirty`` when
-    tracked files differ from it)."""
-    if os.environ.get("HALO_EVAL_COMMIT"):
-        return os.environ["HALO_EVAL_COMMIT"]
-    git = ["git", "-C", str(hf_jobs.HALO)]
-    head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-    dirty = subprocess.run([*git, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True)
-    return head + ("+dirty" if dirty.stdout.strip() else "")
 
 
 def submit(args: argparse.Namespace) -> None:
@@ -159,7 +144,7 @@ def submit(args: argparse.Namespace) -> None:
             }
             contract.require_frozen(terms, contract.deviations(terms, settings), exploratory=False)
     for reference in {args.eval_set, *(run["model"] for run in runs)}:
-        if _on_volume(reference) and not hf_jobs.volume_exists(reference):
+        if hf_jobs.on_volume(reference) and not hf_jobs.volume_exists(reference):
             raise SystemExit(f"no Modal volume holds {reference}")
     for run in runs:
         if hf_jobs.volume_exists(f"{eval_run.OUT_ROOT}/{run['run_id']}"):
@@ -171,7 +156,13 @@ def submit(args: argparse.Namespace) -> None:
     passed = [f"--concurrency={args.concurrency}", f"--sandbox={args.sandbox}"]
     passed += ["--final"] * args.final + ["--exploratory"] * args.exploratory
     passed += [f"--limit={args.limit}"] * bool(args.limit) + [f"--seeds={args.seeds}"] * bool(args.seeds)
-    spec = {"runs": runs, "eval_set": args.eval_set, "args": passed, "final": args.final, "commit": _commit()}
+    spec = {
+        "runs": runs,
+        "eval_set": args.eval_set,
+        "args": passed,
+        "final": args.final,
+        "commit": hf_jobs.checkout_commit(),
+    }
     hf_jobs.submit(
         name=f"eval-{'+'.join(run['run_id'] for run in runs)}"[:80],
         module="medimg.eval.hf_eval",

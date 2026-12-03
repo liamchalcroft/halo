@@ -3,12 +3,10 @@ server: its own event loop, environment threads and cell sandbox on this host, a
 timed out, retried or not; and the probe that shows what a cell of that sandbox can reach before any episode runs."""
 
 import asyncio
-import base64
 import hashlib
 import json
 import logging
 import os
-import pathlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from typing import Any
@@ -23,7 +21,7 @@ from halo.environments.rollouts.eval_runner import collect_results
 from halo.inference.openai_client import build_openai_client
 from medimg.credentials import is_credential
 from medimg.env.environment import CELL_MEMORY_MB, build_cell_sandbox
-from medimg.eval import records
+from medimg.eval import eval_set, records
 
 logger = logging.getLogger(__name__)
 
@@ -99,10 +97,6 @@ async def _collect(env, examples, client, rollout, concurrency: int) -> list[dic
     return await collect_results(
         env, examples, client, rollout=rollout, max_workers=concurrency, collect_trajectories=True
     )
-
-
-def _image_data_uri(path: str) -> str:
-    return "data:image/png;base64," + base64.b64encode(pathlib.Path(path).read_bytes()).decode("ascii")
 
 
 def _build_environment(job: SeedPass, training: TrainingContract):
@@ -187,7 +181,7 @@ def play_seed(job: SeedPass) -> tuple[dict[str, Any], list[dict[str, Any]], int]
             {
                 "prompt": row["prompt"],
                 "context": {
-                    TASK_IMAGES_KEY: (_image_data_uri(row["path"]),),
+                    TASK_IMAGES_KEY: (eval_set.image_data_uri(row["path"]),),
                     gold_field: row["gold"],
                 },
                 "group": row["case"],

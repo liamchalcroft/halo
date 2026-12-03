@@ -63,6 +63,11 @@ JOB_ENV = {
 }
 
 
+def on_volume(reference: str) -> bool:
+    """Whether ``reference`` is a path under one of :data:`VOLUMES` rather than a Hub id."""
+    return reference.startswith(tuple(f"{root}/" for root in VOLUMES))
+
+
 def _volume_of(path: str) -> tuple[str, str]:
     """``(volume, path on it)`` for a local path under one of :data:`VOLUMES`."""
     for root, volume in VOLUMES.items():
@@ -204,6 +209,17 @@ def _pack_checkout(dest: pathlib.Path) -> pathlib.Path:
     with tarfile.open(path, "w:gz") as tar:
         tar.add(HALO, arcname=".", filter=keep)
     return path
+
+
+def checkout_commit() -> str:
+    """The commit the shipped tree is: ``HALO_EVAL_COMMIT`` when it was exported from one, else HEAD (``+dirty`` when
+    tracked files differ from it)."""
+    if os.environ.get("HALO_EVAL_COMMIT"):
+        return os.environ["HALO_EVAL_COMMIT"]
+    git = ["git", "-C", str(HALO)]
+    head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    dirty = subprocess.run([*git, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True)
+    return head + ("+dirty" if dirty.stdout.strip() else "")
 
 
 def modal_token() -> dict[str, str]:

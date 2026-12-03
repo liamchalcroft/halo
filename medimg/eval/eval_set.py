@@ -9,6 +9,7 @@ Standard library only.
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import logging
@@ -91,6 +92,11 @@ def build_nova(manifest: pathlib.Path, root: pathlib.Path, out: pathlib.Path):
         rows,
         {f"images/{e['image']}": root / e["image"] for e in entries},
     )
+
+
+def image_data_uri(path: str) -> str:
+    """The slice at ``path`` as the PNG data URI an episode shows: its file's bytes, unchanged."""
+    return "data:image/png;base64," + base64.b64encode(pathlib.Path(path).read_bytes()).decode("ascii")
 
 
 def resolve(reference: str) -> pathlib.Path:
