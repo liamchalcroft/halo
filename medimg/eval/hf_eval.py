@@ -1,7 +1,7 @@
 """The brain localiser's eval (medimg.eval.eval_run, as run_eval.py runs it on Modal) on one Hugging Face Jobs GPU
 through medimg.hf_jobs: the model (a Hub id or a /runs checkpoint), the split manifests and their images come from the
 Modal volumes, tool cells run in Modal Sandboxes, and /runs/eval/<run-id>/ goes back to halo-runs at the same path.
-The default l4x1 (24 GB, 8 vCPUs) is the cheapest flavor that holds the 4B model at a 12288-token context beside the
+The default l4x1 (24 GB, 8 vCPUs) is the cheapest flavor that holds the 4B model at a 16384-token context beside the
 seed processes; a10g-small has the same GPU memory but 4 vCPUs and 15 GB of RAM.
     python3 -m medimg.eval.hf_eval --model /runs/sft/<run>/merged --split nova --run-id <id> --dry-run
 """

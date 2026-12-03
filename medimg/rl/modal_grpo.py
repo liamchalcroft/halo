@@ -168,7 +168,7 @@ def main(
     entry: str = "medimg.env.train",
     overrides: str = "",
     vllm_args: str = VLLM_ARGS,
-    max_model_len: int = 12288,
+    max_model_len: int = 16384,
     chat_template: str = CHAT_TEMPLATE,
     extra_env: str = "",
     secrets: str = "",

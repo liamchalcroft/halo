@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 TRAINING_CONFIG = "examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-regate.yaml"
 # The RL rollout server's context (medimg/rl/colocated.py), so an episode overflows here exactly where it would there.
-MAX_MODEL_LEN = 12288
+MAX_MODEL_LEN = 16384
 SERVED_NAME = "student"
 OUT = pathlib.Path("/runs/eval")
 DATA_ROOT = "/data"

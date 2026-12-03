@@ -143,7 +143,7 @@ def main() -> None:
     parser.add_argument("--entry", default="medimg.env.train")
     parser.add_argument("--overrides", default="")
     parser.add_argument("--vllm-args", default=VLLM_ARGS)
-    parser.add_argument("--max-model-len", type=int, default=12288)
+    parser.add_argument("--max-model-len", type=int, default=16384)
     parser.add_argument("--chat-template", default=CHAT_TEMPLATE)
     parser.add_argument("--extra-env", default="", help="KEY=VALUE,... for the trainer (NCCL_/VLLM_ ones reach vLLM)")
     parser.add_argument("--secrets", default="", help="comma-separated local environment variables to forward")

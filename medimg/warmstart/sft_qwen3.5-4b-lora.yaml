@@ -18,7 +18,7 @@ dataset:
 conversation_field: prompt
 tools_field: tools
 test_size: 0.05
-max_length: 8192  # one 480x480 slice (225 vision tokens) + system, tools and four turns; VLM rows are never truncated
+max_length: 16384  # one slice (225 vision tokens), system, tools, eight turns of up to 3072 tokens and their tool outputs; VLM rows are never truncated
 
 # --- LoRA on the language model only ---
 # The base, vision tower and merger included, is frozen under adapters (freeze_vision_tower is refused with use_peft),
