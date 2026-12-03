@@ -116,9 +116,13 @@ def test_a_cell_sees_an_empty_environment(sandbox, credentials):
 
 
 def test_a_cell_cannot_read_root_processes_environments(sandbox, credentials):
-    paths = ["/proc/1/environ", f"/proc/{os.getpid()}/environ", f"/proc/{os.getppid()}/environ"]
+    roots = [name for name in os.listdir("/proc") if name.isdigit() and os.stat(f"/proc/{name}").st_uid == 0]
+    assert str(os.getpid()) in roots
+    paths = [f"/proc/{pid}/environ" for pid in roots]
     reads = found(sandbox, f"print({{path: attempt(lambda: open(path, 'rb').read()) for path in {paths!r}}})")
-    assert set(reads.values()) == {"PermissionError"}, reads
+    # A root process may exit between the listing and the read.
+    assert set(reads.values()) <= {"PermissionError", "FileNotFoundError", "ProcessLookupError"}, reads
+    assert reads[f"/proc/{os.getpid()}/environ"] == "PermissionError"
 
 
 def test_a_cell_cannot_read_a_root_owned_private_file(sandbox, root_dir):
