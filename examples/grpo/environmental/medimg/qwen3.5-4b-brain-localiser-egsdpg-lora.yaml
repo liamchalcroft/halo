@@ -55,6 +55,8 @@ episode_timeout: 360.0
 # Each round rolls out while the one before it trains, one round stale (the IS ratio corrects it).
 enable_prefetch: true
 train_on_sampled_tokens: true
+# The IS weight from the loss forward's detached log-probs: no separate no-grad recompute pass over the round.
+loss_forward_importance_weights: true
 
 # --- Dataset ---
 dataset:

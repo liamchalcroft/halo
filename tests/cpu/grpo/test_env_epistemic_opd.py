@@ -2,7 +2,8 @@
 """The epistemically-gated OPD term of environmental GRPO: the per-turn hints an environment writes, spliced into each
 turn's engine prompt at the end of its last observation; the teacher rows the batch carries, whose image runs and
 M-RoPE positions are the student's up to the hint; the term on the rows the hint gates, with the student's pixels; and
-its refusals. At beta 0 the step trains exactly what the gate-off step does."""
+its refusals. At beta 0 the step trains exactly what the gate-off step does, and with the importance weight taken from
+the loss forward it trains what the no-grad pass's weight trains."""
 
 import inspect
 import math
@@ -24,6 +25,7 @@ from halo.environments.episodes.messages import Message, Trajectory
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.trainers.distillation.divergences import pooled_token_mean, reverse_kl_loss
 from halo.trainers.distillation.opd_term import beta_warmup_decay
+from halo.trainers.grpo.environmental.loss.loss_forward_weights import LossForwardImportanceMixin
 from halo.trainers.grpo.environmental.step_batch import (
     EPISTEMIC_GATE_KEY,
     EPISTEMIC_GATED_TOKENS_KEY,
@@ -42,6 +44,14 @@ from halo.trainers.grpo.environmental.trajectory_tokenize import (
     build_task_vision,
     image_token_runs,
     single_trajectory_row,
+)
+from halo.trainers.grpo.loss_forward_seam import LossForwardSeam
+from halo.trainers.grpo.objective.logratio import LOGRATIO_MEAN_KEY, compute_is_ratio
+from halo.trainers.grpo.objective.loss_inputs import (
+    IMPORTANCE_RATIO_KEY,
+    IS_CORRECTED_MASK_KEY,
+    IS_SAMPLING_LOGPS_KEY,
+    NEGATIVE_ONLY_ROWS_KEY,
 )
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from tests.common.env_grpo_batch import batch_host, build, engine_view_env, episode, row
@@ -689,6 +699,148 @@ def test_text_rows_take_the_term_on_either_scorer(chunked):
         model.train()
     opd = (reverse_kl_loss(student, teacher, 1.0).sum(-1) * inputs["tool_mask"]).sum() / 5
     torch.testing.assert_close(loss.detach(), grpo.detach() + 0.5 * opd, atol=1e-5, rtol=1e-4)
+
+
+# --- The importance weight from the loss forward, beside the term ---
+
+_IS_CLIP = 3.0
+
+
+def _weighted_host(model, processor, *, fused: bool) -> Trainer:
+    """:func:`_loss_host` at beta 0.5 under the IS correction, one row per micro-batch, its weight from the no-grad
+    pass or, ``fused``, from the loss forward."""
+    host = _loss_host(model, processor, "evidence", 0.5)
+    host.args.per_device_train_batch_size = 1
+    host.use_vllm = host.vllm_importance_sampling_correction = host._is_correction = True
+    host.vllm_importance_sampling_clip_max = _IS_CLIP
+    host.use_liger_kernel = False
+    host._routing_injector = None
+    host._skips_logprob_pass = fused
+    host._loss_forward_metrics = WorldMetrics() if fused else None
+    return host
+
+
+def _weighted_round(model, processor, uri) -> tuple[dict, dict, torch.Tensor]:
+    """``(pass round, fused round, log-ratio)``: the weight the no-grad recompute builds against perturbed sampling
+    log-probs, and the sampling-side inputs the loss forward builds it from."""
+    inputs = _image_inputs(processor, uri)
+    ids = torch.cat([inputs["prompt_ids"], inputs["completion_ids"]], 1)
+    mask = torch.cat([inputs["prompt_mask"], inputs["completion_mask"]], 1)
+    vision = {
+        k: inputs[k] for k in ("pixel_values", "image_grid_thw", "num_images", "mm_token_type_ids") if k in inputs
+    }
+    host = _weighted_host(model, processor, fused=False)
+    with torch.no_grad():
+        recompute = host._get_per_token_logps_and_entropies(
+            model, ids, mask, inputs["completion_ids"].size(1), compute_entropy=False, **vision
+        )[0]
+    noise = torch.randn(recompute.shape, generator=torch.Generator().manual_seed(11)) * 0.9
+    sampling = (recompute - noise).clamp(max=-1e-3)
+    rows = ids.size(0)
+    ratio, logps_diff, corrected = compute_is_ratio(
+        recompute, sampling, inputs["completion_mask"].bool(), torch.ones(rows, dtype=torch.bool), _IS_CLIP
+    )
+    assert (ratio[corrected] - 1).abs().max() > 0.5, "a weight near 1 compares nothing"
+    in_pass = inputs | {IMPORTANCE_RATIO_KEY: ratio}
+    fused = inputs | {
+        IS_SAMPLING_LOGPS_KEY: sampling,
+        IS_CORRECTED_MASK_KEY: corrected,
+        NEGATIVE_ONLY_ROWS_KEY: torch.zeros(rows, dtype=torch.bool),
+    }
+    return in_pass, fused, logps_diff
+
+
+def _train_round(host, model, batch: dict) -> tuple[float, dict[str, torch.Tensor]]:
+    """The round as one-row micro-batches through the trainer's own ``compute_loss``, TRL's per-row pixel split
+    included: ``(summed loss, parameter gradients)``."""
+    model.zero_grad(set_to_none=True)
+    total = 0.0
+    for chunk in split_tensor_dict(split_pixel_values_by_grid(batch), batch["advantages"].size(0)):
+        loss = Trainer.compute_loss(host, model, unsplit_pixel_values_by_grid(chunk))
+        loss.backward()
+        total += loss.item()
+    return total, {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+
+def _assert_rounds_match(got: tuple[float, dict], want: tuple[float, dict]) -> None:
+    assert got[0] == pytest.approx(want[0], rel=1e-5, abs=1e-7)
+    assert got[1].keys() == want[1].keys() and want[1]
+    for name, grad in want[1].items():
+        torch.testing.assert_close(got[1][name], grad, rtol=1e-4, atol=1e-7, msg=name)
+
+
+def test_the_loss_forward_weight_trains_the_pass_weights_step_beside_the_term_on_image_rows(
+    processor, uri, monkeypatch
+):
+    """The seam fires once per micro-batch though the no-grad teacher forwards after the student, and the step's
+    loss, gradients, divergence and log-ratio are the pass's."""
+    firings = []
+    verify = LossForwardSeam.verify
+    monkeypatch.setattr(LossForwardSeam, "verify", lambda seam: (firings.append(seam.fired), verify(seam))[1])
+    model = _tiny_vlm(processor)
+    in_pass, fused, logps_diff = _weighted_round(model, processor, uri)
+    pass_host = _weighted_host(model, processor, fused=False)
+    want = _train_round(pass_host, model, in_pass)
+    assert abs(want[0]) > 1e-4 and not firings
+    unweighted = _train_round(
+        _weighted_host(model, processor, fused=False),
+        model,
+        in_pass | {IMPORTANCE_RATIO_KEY: torch.ones_like(in_pass[IMPORTANCE_RATIO_KEY])},
+    )
+    with pytest.raises(AssertionError):
+        _assert_rounds_match(unweighted, want)
+
+    towers = []
+    model.model.visual.register_forward_hook(lambda module, args, output: towers.append(torch.is_grad_enabled()))
+    host = _weighted_host(model, processor, fused=True)
+    got = _train_round(host, model, fused)
+    assert towers == [True, False] * 2, "each micro-batch's student and then its no-grad teacher read the image"
+    assert firings == [1, 1]
+    assert host._loss_forward_seam is None
+    _assert_rounds_match(got, want)
+
+    divergence = host._epistemic_metrics.flush()[EPISTEMIC_OPD_KL_KEY]
+    assert divergence > 0
+    assert divergence == pytest.approx(pass_host._epistemic_metrics.flush()[EPISTEMIC_OPD_KL_KEY], rel=1e-5)
+    host._flush_loss_forward_metrics()
+    counted = fused[IS_CORRECTED_MASK_KEY] & (fused["completion_mask"] & fused["tool_mask"]).bool()
+    logged = (logps_diff * counted).sum() / counted.sum()
+    assert host._metrics["train"][LOGRATIO_MEAN_KEY] == [pytest.approx(logged.item(), rel=1e-4, abs=1e-6)]
+
+
+def test_a_teacher_scored_as_the_loss_forward_is_would_raise_as_a_second_firing(processor, uri, monkeypatch):
+    """Negative control: a teacher forward through the grad-enabled scorer with entropy would be counted, and the
+    seam raises rather than weigh the loss by whichever forward fired first."""
+    completion_logits = Trainer._completion_logits
+
+    def scored_teacher(self, model, prefix_ids, prefix_mask, completion_ids, completion_mask, **vision):
+        with torch.enable_grad():
+            self._get_per_token_logps_and_entropies(
+                model,
+                torch.cat([prefix_ids, completion_ids], 1),
+                torch.cat([prefix_mask, completion_mask], 1),
+                completion_ids.size(1),
+                compute_entropy=True,
+                num_images=[1] * prefix_ids.size(0),
+                **vision,
+            )
+        return completion_logits(self, model, prefix_ids, prefix_mask, completion_ids, completion_mask, **vision)
+
+    monkeypatch.setattr(Trainer, "_completion_logits", scored_teacher)
+    model = _tiny_vlm(processor)
+    _, fused, _ = _weighted_round(model, processor, uri)
+    with pytest.raises(RuntimeError, match="scored 2 time"):
+        _train_round(_weighted_host(model, processor, fused=True), model, fused)
+
+
+def test_a_fused_micro_batch_left_without_its_weight_raises_instead_of_training_unweighted(
+    processor, uri, monkeypatch
+):
+    monkeypatch.setattr(LossForwardImportanceMixin, "_weigh_from_loss_forward", lambda self, seam, logps: None)
+    model = _tiny_vlm(processor)
+    _, fused, _ = _weighted_round(model, processor, uri)
+    with pytest.raises(KeyError, match=IMPORTANCE_RATIO_KEY):
+        _train_round(_weighted_host(model, processor, fused=True), model, fused)
 
 
 # --- The step's batch ---
