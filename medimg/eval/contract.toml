@@ -2,8 +2,11 @@
 # files differ unless --exploratory is passed (its outputs are then labelled exploratory), and writes it with its sha256
 # into every metrics JSON. Numbers measured under another version are not comparable with numbers under this one: a
 # change here is a new version, never an edit in place.
-version = "brain-localiser-eval-v1"
+version = "brain-localiser-eval-v2"
 frozen = "2026-12-03"
+# v2 over v1: the tool library gains focal_anomalies (the tools prompt and medimg/env/tools.py, now pinned, change)
+# and the protocol carries calibration_weight 0.15. Sampling, seeds, budgets, splits, scoring and validity are v1's;
+# the no-tools prompt is unchanged, so a v1 no-tools number stands under v2.
 
 [sampling]
 # The Qwen3.5 card's thinking-mode setting for precise coding, every penalty off and sent explicitly.
@@ -31,7 +34,7 @@ request_timeout_s = 120.0
 # local backend is exploratory only.
 max_turns = 8
 sandboxes = ["confined", "bubblewrap"]
-system_prompt_sha256 = "20ba1a945f7140a83f2b16509ad5f19949950916d7f607bcd9aae7343f124839"
+system_prompt_sha256 = "35088bce3038d8c69a9256c0e6bc89cae1f219c794601eb66b8e7d6c0c6bf51c"
 
 [modes.no_tools]
 # The same answer JSON in a single turn: DIRECT_SYSTEM_PROMPT, no tool schema, no sandbox.
@@ -70,8 +73,9 @@ test_patients = "medimg/eval/splits/brain_v3b_test_patients.txt"
 # NOVA and any other set with no brain_v3b patient are external: reported, never selected on.
 
 [pins]
-"medimg/eval/nova_scorer.py" = "9791972aab0b9d98cd051af00111d91e2b59f9e5440b1b73879b7b3874339b62"
-"medimg/eval/student_protocol.yaml" = "6bf65cc7e5f64c107ad52eabb1d5cf1f9e9266b6adda9833cc0feef23dd11c0e"
+"medimg/eval/nova_scorer.py" = "667cb3365d766d927d8a70e7914c7fb5a1aba49203d75f3e9d421688dd1078a5"
+"medimg/eval/student_protocol.yaml" = "640e373bd8bbb3cd6b5a38e560b6db9d14b3ab2eb33fa125e33d037dd22c0b26"
+"medimg/env/tools.py" = "844efa809baa50d197b706d5649ecd13030a08a1f85e5faf199d270179d4ab3d"
 "jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja" = "3f7ae5dd7df78f83bcb86c4da9663807518754ca6319b496065b36d767e826ee"
 "medimg/eval/splits/brain_v3b_dev_patients.txt" = "40e57aba6722a1634d63e0b0a00959b73510ebde48915d1f86713f7410e2d3f7"
 "medimg/eval/splits/brain_v3b_dev300_images.txt" = "88afca86aadcc5f7cd2053e971c7ffccafe9d233b5d1db548f665e750e89dfa8"

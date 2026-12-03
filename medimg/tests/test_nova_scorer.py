@@ -124,3 +124,14 @@ def test_a_drawn_case_brings_its_images_from_every_seed():
 def test_definitions_name_every_reported_metric():
     for phrase in ("AP@t", "mAP30", "mAP50:95", "TP30", "ACC50", "101 recall points", "Paired bootstrap"):
         assert phrase in nova_scorer.DEFINITIONS
+
+
+def test_each_gold_box_records_whether_it_was_matched_at_iou_030():
+    gold = [[0, 0, 10, 10], [100, 100, 10, 10], [300, 300, 10, 10]]
+    predictions = [
+        Prediction((0, 0, 10, 10), 0.9),
+        Prediction((100, 100, 112, 112), 0.5),
+        Prediction((0, 0, 10, 10), 0.4),
+    ]
+    matches = nova_scorer.match_image(predictions, gold)
+    assert matches.gold_matched30.tolist() == [True, True, False]

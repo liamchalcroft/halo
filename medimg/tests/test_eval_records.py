@@ -178,3 +178,37 @@ def test_seed_passes_that_disagree_are_refused():
     mislabelled = (1, {"sampling": SAMPLING}, [records.episode_record(rows[0], 0, sample(None))])
     with pytest.raises(ValueError, match="another seed"):
         records.merge_seed_passes([one, mislabelled])
+
+
+def test_focal_anomalies_calls_are_counted_from_the_cells_an_episode_ran():
+    episode = sample(answer([]))
+    code = "print(focal_anomalies())\nprint(focal_anomalies (patch_size=16, box=(0, 0, 9, 9)))\nprint(crop_stats(0, 0, 9, 9))"
+    calls = [{"id": "c", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": code})}}]
+    episode["trajectory"]["messages"].append({"role": "assistant", "content": "", "tool_calls": calls})
+    record = records.episode_record(row("a", []), 0, episode)
+    assert record["focal_anomalies_calls"] == 2
+    assert records.episode_summary([record])["mean_focal_anomalies_calls"] == 2.0
+
+
+def test_subgroup_recall_splits_gold_boxes_by_size_and_lesion_count_and_counts_satisfaction_of_search():
+    small, mid, large = [0, 0, 20, 20], [100, 100, 50, 50], [200, 200, 100, 100]  # 0.17%, 1.1%, 4.3% of the frame
+    xyxy = lambda b: [b[0], b[1], b[0] + b[2], b[1] + b[3]]  # noqa: E731
+    recs = [
+        # Multi-lesion slice: the large box found, the small one missed (a satisfaction-of-search miss).
+        records.episode_record(row("a", [small, large]), 0, sample(answer([(xyxy(large), 0.9)]))),
+        # Single-lesion slice, found.
+        records.episode_record(row("b", [mid]), 0, sample(answer([(xyxy(mid), 0.8)]))),
+        # Multi-lesion slice with nothing found: no satisfaction of search to miss.
+        records.episode_record(row("c", [small, mid]), 0, sample(answer([]))),
+    ]
+    groups = records.seed_subgroups(recs)
+    assert groups["recall30_small"] == {"value": 0.0, "gold_boxes": 2}
+    assert groups["recall30_mid"] == {"value": 0.5, "gold_boxes": 2}
+    assert groups["recall30_large"] == {"value": 1.0, "gold_boxes": 1}
+    assert groups["recall30_single"] == {"value": 1.0, "gold_boxes": 1}
+    assert groups["recall30_multi"] == {"value": 0.25, "gold_boxes": 4}
+    assert groups["sos_miss_rate"] == {"value": 0.5, "gold_boxes": 2}
+    pooled = records.subgroups(
+        {0: recs, 1: [records.episode_record(row(r["image"], r["gold"]), 1, sample(None)) for r in recs]}
+    )
+    assert pooled["mean"]["recall30_large"]["value"] == 0.5 and pooled["mean"]["sos_miss_rate"]["value"] is None

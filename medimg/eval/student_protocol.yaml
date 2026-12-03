@@ -10,6 +10,7 @@ environment_kwargs:
   gold_field: boxes
   outcome_weight: 0.98
   evidence_weight: 0.02
+  calibration_weight: 0.15
 rewards:
   - source: environment
 

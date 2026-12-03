@@ -45,12 +45,14 @@ class Prediction:
 
 @dataclass(frozen=True)
 class ImageMatches:
-    """Per prediction of one image: its confidence and whether it is a true positive at each of ``IOU_THRESHOLDS``."""
+    """Per prediction of one image: its confidence and whether it is a true positive at each of ``IOU_THRESHOLDS``;
+    per gold box, in the given order, whether a prediction matched it at 0.30."""
 
     confidences: np.ndarray
     true_positive: np.ndarray
     gold_count: int
     hit50: bool
+    gold_matched30: np.ndarray
 
 
 def _area(boxes: np.ndarray) -> np.ndarray:
@@ -73,18 +75,19 @@ def match_image(predictions: Sequence[Prediction], gold_xywh: Sequence[Sequence[
     gold = np.concatenate([gold[:, :2], gold[:, :2] + gold[:, 2:]], axis=1)
     iou = _iou(pred, gold) if len(pred) and len(gold) else np.zeros((len(pred), len(gold)))
     true_positive = np.zeros((len(pred), len(IOU_THRESHOLDS)), bool)
+    matched = np.zeros((len(IOU_THRESHOLDS), len(gold)), bool)
     for t, threshold in enumerate(IOU_THRESHOLDS):
-        free = np.ones(len(gold), bool)
         for p in range(len(pred)):
-            if not free.any():
+            if matched[t].all():
                 break
-            candidates = np.where(free, iou[p], -1.0)
+            candidates = np.where(matched[t], -1.0, iou[p])
             best = int(np.argmax(candidates))
             if candidates[best] >= threshold:
                 true_positive[p, t] = True
-                free[best] = False
+                matched[t, best] = True
     hit50 = bool((iou >= 0.5).any()) if iou.size else False
-    return ImageMatches(np.array([predictions[i].confidence for i in order], float), true_positive, len(gold), hit50)
+    confidences = np.array([predictions[i].confidence for i in order], float)
+    return ImageMatches(confidences, true_positive, len(gold), hit50, matched[0])
 
 
 def average_precision(confidences: np.ndarray, true_positive: np.ndarray, gold_count: int) -> float:
