@@ -58,5 +58,15 @@ def test_a_process_without_credentials_does_not_restart(tmp_path, monkeypatch):
 def test_a_credential_in_the_environment_is_refused_with_its_name_only(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-value")
     with pytest.raises(RuntimeError, match="OPENROUTER_API_KEY") as raised:
-        credentials.require_credential_free()
+        credentials.require_credential_free(cells_share_this_user=False)
     assert "sk-or-value" not in str(raised.value)
+
+
+def test_cells_of_this_user_are_refused_beside_a_readable_credential_cache(tmp_path, monkeypatch):
+    for name in [n for n in credentials.os.environ if credentials.is_credential(n)]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert "readable_credential_caches" not in credentials.require_credential_free(cells_share_this_user=False)
+    (tmp_path / ".modal.toml").write_text("[default]")
+    with pytest.raises(RuntimeError, match="modal.toml is readable"):
+        credentials.require_credential_free(cells_share_this_user=True)

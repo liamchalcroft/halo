@@ -3,6 +3,7 @@ secrets reach a job and which values stay off its command line, and the in-job v
 ``python -m pytest medimg/tests/test_hf_jobs.py -q`` from the repository root."""
 
 import json
+import os
 import subprocess
 import sys
 
@@ -74,13 +75,72 @@ def test_an_eval_dry_run_ships_nothing_and_passes_the_job_no_hf_token(launched, 
     assert cmd[cmd.index("--flavor") + 1] == "h200"
     spec = job_spec(cmd)
     assert [run["mode"] for run in spec["runs"]] == ["tools", "no_tools"] and spec["final"] is False
-    assert spec["args"] == [f"--concurrency={eval_run.CONCURRENCY}", "--sandbox=local"]
+    assert spec["args"] == [f"--concurrency={eval_run.CONCURRENCY}", "--sandbox=confined"]
 
 
-def test_each_eval_runs_the_frozen_eval_as_its_own_command():
-    spec = {"eval_set": "/runs/eval-sets/dev", "args": ["--sandbox=local"]}
-    argv = hf_eval._eval_argv(spec, {"run_id": "d", "model": "Qwen/Qwen3.5-4B", "mode": "no_tools"})
-    assert argv[1:3] == ["-m", "medimg.eval.eval_run"] and "--no-tools" in argv and argv[-1] == "--sandbox=local"
+def test_each_eval_runs_the_frozen_eval_as_its_own_command_into_staging():
+    spec = {"eval_set": "/runs/eval-sets/dev", "args": ["--sandbox=confined"]}
+    argv = hf_eval._eval_argv(spec, {"run_id": "d", "model": "Qwen/Qwen3.5-4B", "mode": "no_tools"}, None)
+    assert argv[1:3] == ["-m", "medimg.eval.eval_run"] and "--no-tools" in argv and argv[-1] == "--sandbox=confined"
+    assert argv[argv.index("--out-root") + 1] == hf_eval.STAGING
+
+
+def test_publish_copies_regular_files_only_and_never_follows_a_link(tmp_path):
+    staging, dest, outside = tmp_path / "staging", tmp_path / "dest", tmp_path / "outside"
+    (staging / "nested").mkdir(parents=True)
+    outside.mkdir()
+    (outside / "secret").write_text("root's file")
+    (staging / "metrics.json").write_text("{}")
+    (staging / "nested" / "predictions.jsonl").write_text("x")
+    (staging / "link").symlink_to(outside / "secret")
+    (staging / "dirlink").symlink_to(outside, target_is_directory=True)
+    os.mkfifo(staging / "fifo")
+    skipped = hf_eval.publish(staging, dest)
+    assert sorted(skipped) == ["dirlink", "fifo", "link"]
+    assert sorted(str(p.relative_to(dest)) for p in dest.rglob("*")) == [
+        "metrics.json",
+        "nested",
+        "nested/predictions.jsonl",
+    ]
+    assert not any(p.is_symlink() for p in dest.rglob("*"))
+
+
+@pytest.fixture
+def final_play(tmp_path, monkeypatch):
+    """hf_eval.play with the eval and the uploads recorded, and the run's root and staging under tmp_path."""
+    monkeypatch.setattr(eval_run, "OUT_ROOT", str(tmp_path / "eval"))
+    monkeypatch.setattr(hf_eval, "STAGING", str(tmp_path / "staging"))
+    seen = {"uploads": [], "argv": None}
+
+    def run(argv, **kwargs):
+        seen["argv"] = argv
+        seal = eval_run.seal_path(tmp_path / "eval", "m")
+        seen["sealed_before_eval"] = seal.exists()
+        (tmp_path / "staging" / "t1").mkdir(parents=True)
+        (tmp_path / "staging" / "t1" / "metrics.json").write_text("{}")
+        return subprocess.CompletedProcess(argv, 1)
+
+    monkeypatch.setattr(hf_eval.subprocess, "run", run)
+    monkeypatch.setattr(hf_jobs, "upload", seen["uploads"].append)
+    return seen
+
+
+def test_a_final_runs_seal_is_roots_claimed_before_the_eval_and_uploaded_when_it_fails(final_play, tmp_path):
+    spec = {"eval_set": "/runs/eval-sets/test", "args": [], "final": True}
+    assert hf_eval.play(spec, {"run_id": "t1", "model": "m", "mode": "tools"}, {}) == 1
+    seal = eval_run.seal_path(tmp_path / "eval", "m")
+    assert final_play["sealed_before_eval"] and f"--seal-claimed={seal}" in final_play["argv"]
+    assert final_play["uploads"] == [str(tmp_path / "eval" / "t1"), str(seal)]
+    assert (tmp_path / "eval" / "t1" / "metrics.json").exists()
+    with pytest.raises(SystemExit, match="already had its final test run"):
+        hf_eval.play(spec, {"run_id": "t2", "model": "m", "mode": "tools"}, {})
+
+
+def test_an_eval_refuses_a_seal_claimed_for_another_run(tmp_path):
+    seal = eval_run.seal(tmp_path, "m", "t1")
+    eval_run.require_seal(seal, "m", "t1")
+    with pytest.raises(SystemExit, match="not m run t2"):
+        eval_run.require_seal(seal, "m", "t2")
 
 
 @pytest.mark.parametrize(
@@ -90,6 +150,7 @@ def test_each_eval_runs_the_frozen_eval_as_its_own_command():
         (["--run", "a", "m", "agentic"], "unknown mode"),
         (["--run", "a", "m", "tools", "--limit", "10"], "--exploratory"),
         (["--run", "a", "m", "tools", "--seeds", "0"], "--exploratory"),
+        (["--run", "a", "m", "tools", "--sandbox", "local"], "sandbox"),
     ],
 )
 def test_an_eval_launch_off_the_contract_is_refused(launched, monkeypatch, argv, message):

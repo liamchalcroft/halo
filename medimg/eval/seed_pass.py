@@ -1,6 +1,6 @@
 """One sampling seed's pass of the localiser eval over an eval set, run in a process of its own against the shared vLLM
-server: its own event loop, environment threads and cell sandbox (``local`` or ``bubblewrap`` on this host), and its
-own count of the requests that timed out, retried or not."""
+server: its own event loop, environment threads and cell sandbox on this host, and its own count of the requests that
+timed out, retried or not; and the probe that shows what a cell of that sandbox can reach before any episode runs."""
 
 import asyncio
 import base64
@@ -21,10 +21,43 @@ from halo.environments.episodes.episode_keys import TASK_IMAGES_KEY
 from halo.environments.registry import build_environment
 from halo.environments.rollouts.eval_runner import collect_results
 from halo.inference.openai_client import build_openai_client
-from medimg.env.environment import CELL_MEMORY_MB
+from medimg.credentials import is_credential
+from medimg.env.environment import CELL_MEMORY_MB, build_cell_sandbox
 from medimg.eval import records
 
 logger = logging.getLogger(__name__)
+
+# Each sandbox the eval offers as the environment's backend options. ``confined`` runs each session's cells as an
+# unprivileged uid of their own (root launches them); ``local`` confines nothing and is exploratory only.
+SANDBOX_OPTIONS = {
+    "confined": {"sandbox_backend": "local", "sandbox_options": {"drop_privileges": True}},
+    "bubblewrap": {"sandbox_backend": "bubblewrap", "sandbox_options": {"memory_limit_mb": CELL_MEMORY_MB}},
+    "local": {
+        "sandbox_backend": "local",
+        "sandbox_options": {"memory_limit_mb": CELL_MEMORY_MB},
+        "allow_unisolated_sandbox": True,
+    },
+}
+# Run in a cell before any episode: its environment's names, the names in every process environment it can read, and
+# whether each of PATHS (set by probe_cells) can be listed and a socket opened.
+PROBE_CELL = """
+import json, os, socket
+def attempt(action):
+    try:
+        action()
+        return "open"
+    except OSError as error:
+        return type(error).__name__
+environs = {}
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        raw = open(f"/proc/{pid}/environ", "rb").read()
+    except OSError:
+        continue
+    environs[pid] = [e.split(b"=", 1)[0].decode() for e in raw.split(b"\\0") if b"=" in e and e.split(b"=", 1)[1]]
+print(json.dumps({"env": sorted(os.environ), "environs": environs, "socket": attempt(socket.socket),
+                  "paths": {p: attempt(lambda p=p: os.listdir(p)) for p in PATHS}}))
+"""
 
 
 @dataclass(frozen=True)
@@ -78,16 +111,43 @@ def _build_environment(job: SeedPass, training: TrainingContract):
     if job.mode == "no_tools":
         config["tools"] = False
     else:
-        config["sandbox_backend"] = job.sandbox_backend
-        config["sandbox_options"] = {"memory_limit_mb": CELL_MEMORY_MB}
-        # The local backend confines nothing; the environment refuses it while any credential is in this process.
-        config["allow_unisolated_sandbox"] = job.sandbox_backend == "local"
+        config.update(SANDBOX_OPTIONS[job.sandbox_backend])
     env = build_environment(training.env_config.environment_type, config)
     prompt_sha = hashlib.sha256(env.system_prompt.encode()).hexdigest()
     if prompt_sha != job.terms["modes"][job.mode]["system_prompt_sha256"]:
         env.close()
         raise RuntimeError(f"the {job.mode} system prompt (sha256 {prompt_sha[:12]}) is not the contract's")
     return env
+
+
+def reach_of(found: dict[str, Any], sockets_refused: bool) -> list[str]:
+    """What a probe cell's report (:data:`PROBE_CELL`) shows in reach: credential names in its own or any readable
+    process environment, a path it could list, and a socket it could open where the sandbox refuses sockets (a
+    bubblewrap jail's isolation is its empty network namespace instead)."""
+    reach = [f"its environment holds {name}" for name in found["env"] if is_credential(name)]
+    reach += [
+        f"pid {pid}'s environment holds {name}"
+        for pid, names in found["environs"].items()
+        for name in names
+        if is_credential(name)
+    ]
+    reach += [f"it can list {path}" for path, outcome in found["paths"].items() if outcome == "open"]
+    return reach + (["it can open a socket"] if sockets_refused and found["socket"] == "open" else [])
+
+
+def probe_cells(sandbox: str, paths: list[str]) -> dict[str, Any]:
+    """Run :data:`PROBE_CELL` in a cell of ``sandbox`` (a :data:`SANDBOX_OPTIONS` key) and return its report and
+    :func:`reach_of` it. Raises when the cell does not run."""
+    options = SANDBOX_OPTIONS[sandbox]
+    cells = build_cell_sandbox(options["sandbox_backend"], None, dict(options["sandbox_options"]))
+    try:
+        result = cells.run(f"PATHS = {paths!r}\n{PROBE_CELL}", timeout=60)
+    finally:
+        cells.close()
+    if not result.ok:
+        raise RuntimeError(f"the probe cell failed on the {sandbox} sandbox: {result!r}")
+    found = json.loads(result.stdout.strip().splitlines()[-1])
+    return {"sandbox": sandbox, "cell": found, "reach": reach_of(found, sockets_refused=sandbox == "confined")}
 
 
 def _require_budgets(job: SeedPass, rollout) -> None:

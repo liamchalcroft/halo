@@ -26,8 +26,11 @@ max_model_len = 16384
 request_timeout_s = 120.0
 
 [modes.tools]
-# brain_localiser with its python tool, the student's system prompt.
+# brain_localiser with its python tool, the student's system prompt. Cells run confined: as root-launched unprivileged
+# uids that cannot read the gold boxes, the outputs or a credential (confined), or in a bubblewrap jail. The unconfined
+# local backend is exploratory only.
 max_turns = 8
+sandboxes = ["confined", "bubblewrap"]
 system_prompt_sha256 = "20ba1a945f7140a83f2b16509ad5f19949950916d7f607bcd9aae7343f124839"
 
 [modes.no_tools]

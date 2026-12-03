@@ -2,7 +2,6 @@
 variable names and on-disk caches, the restart that sheds them and the check that none is left in reach. Standard
 library only: launchers import it without a Halo environment."""
 
-import json
 import logging
 import os
 import pathlib
@@ -91,26 +90,29 @@ def _process_scan() -> dict[str, Any]:
     return {"readable": readable, "unreadable": unreadable, "leaks": leaks}
 
 
-def require_credential_free() -> dict[str, Any]:
-    """Evidence (names only, never values) that no credential is in reach of this process's user: none in its own
-    environment, none in a process environment it can read, no readable credential cache under its home or root's.
-    Raises ``RuntimeError`` listing what is in reach otherwise."""
-    caches = [*token_files(os.environ), *token_files({"HOME": "/root"}), SERVICE_ACCOUNT_TOKEN]
-    # os.path.isfile, unlike Path.is_file, answers False for a path behind a directory this user cannot enter.
-    readable_caches = sorted({str(p) for p in caches if os.path.isfile(p) and os.access(p, os.R_OK)})
-    processes = _process_scan()
-    evidence = {
+def require_credential_free(cells_share_this_user: bool) -> dict[str, Any]:
+    """Evidence (names only, never values) that this process holds no credential in its environment and, where its
+    tool cells run as its own user (``cells_share_this_user``), that none is in a process environment or a credential
+    cache that user can read; a sandbox that runs cells as another user is probed from a cell instead. Raises
+    ``RuntimeError`` listing what is in reach otherwise."""
+    evidence: dict[str, Any] = {
         "uid": os.getuid(),
         "environment_names": sorted(os.environ),
         "credentials_in_environment": held(os.environ),
-        "readable_credential_caches": readable_caches,
-        "process_environments": processes,
     }
-    if evidence["credentials_in_environment"] or readable_caches or processes["leaks"]:
-        raise RuntimeError(
-            "a credential is in reach of the tool cells: "
-            f"{json.dumps({k: evidence[k] for k in ('credentials_in_environment', 'readable_credential_caches')})}, "
-            f"process environments {processes['leaks']}. Run the eval without credentials, as a user that cannot "
-            "read the processes holding them."
+    reach = [f"this process's environment holds {name}" for name in evidence["credentials_in_environment"]]
+    if cells_share_this_user:
+        caches = [*token_files(os.environ), *token_files({"HOME": "/root"}), SERVICE_ACCOUNT_TOKEN]
+        # os.path.isfile, unlike Path.is_file, answers False for a path behind a directory this user cannot enter.
+        evidence["readable_credential_caches"] = sorted(
+            {str(p) for p in caches if os.path.isfile(p) and os.access(p, os.R_OK)}
         )
+        evidence["process_environments"] = _process_scan()
+        reach += [f"{path} is readable" for path in evidence["readable_credential_caches"]]
+        reach += [
+            f"pid {leak['pid']} ({leak['command']}) holds {', '.join(leak['credentials'])}"
+            for leak in evidence["process_environments"]["leaks"]
+        ]
+    if reach:
+        raise RuntimeError(f"a credential is in reach of the tool cells: {'; '.join(reach)}. Run without it.")
     return evidence

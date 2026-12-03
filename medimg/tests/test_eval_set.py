@@ -12,6 +12,7 @@ DEV = contract.read_ids(TERMS["splits"]["dev_patients"])
 TEST = contract.read_ids(TERMS["splits"]["test_patients"])
 FROZEN_SETTINGS = {
     "mode": "tools",
+    "sandbox": "confined",
     "seeds": [0, 1, 2],
     "temperature": 0.6,
     "top_p": 0.95,
@@ -95,8 +96,12 @@ def test_a_limit_draws_the_same_subset_whatever_the_row_order():
 def test_the_committed_contract_is_frozen_and_every_departure_is_named():
     assert contract.deviations(TERMS, FROZEN_SETTINGS) == []
     assert contract.deviations(TERMS, {**FROZEN_SETTINGS, "mode": "no_tools", "max_turns": 1}) == []
-    found = contract.deviations(TERMS, {**FROZEN_SETTINGS, "seeds": [0], "temperature": 1.0, "limit": 5})
-    assert [f.split(":")[0] for f in found] == ["seeds", "temperature", "limit"]
+    assert contract.deviations(TERMS, {**FROZEN_SETTINGS, "sandbox": "bubblewrap"}) == []
+    assert contract.deviations(TERMS, {**FROZEN_SETTINGS, "mode": "no_tools", "max_turns": 1, "sandbox": "x"}) == []
+    found = contract.deviations(
+        TERMS, {**FROZEN_SETTINGS, "seeds": [0], "temperature": 1.0, "limit": 5, "sandbox": "local"}
+    )
+    assert [f.split(":")[0] for f in found] == ["seeds", "temperature", "limit", "sandbox"]
     with pytest.raises(SystemExit, match="--exploratory"):
         contract.require_frozen(TERMS, found, exploratory=False)
     contract.require_frozen(TERMS, found, exploratory=True)

@@ -1,15 +1,18 @@
 """The brain localiser's eval under its frozen contract (medimg/eval/contract.toml), credential-free, on one GPU: the
-model served by vLLM, one process per sampling seed (medimg.eval.seed_pass) whose tool cells run on this host's
-``local`` or ``bubblewrap`` sandbox, scored by medimg.eval.nova_scorer with patient-clustered intervals.
+model served by vLLM, one process per sampling seed (medimg.eval.seed_pass) whose tool cells run confined on this host,
+scored by medimg.eval.nova_scorer with patient-clustered intervals.
 
-Reproduce, in the Halo hopper image on one GPU host with the checkout at /workspace and no credential set:
+Reproduce, as root in the Halo hopper image on one GPU host with the checkout at /workspace and no credential set:
 
     python -m medimg.eval.eval_run --model <hub id or dir> --eval-set <hub dataset id or dir> --run-id <id> \
-        [--no-tools] [--sandbox bubblewrap] [--out-root <dir>]
+        [--no-tools] [--sandbox confined|bubblewrap] [--out-root <dir>]
 
-It restarts itself without any credential in its environment and deletes the credential caches before reading an
-input, refuses to start while a credential is still in reach of the cells, and refuses a run that differs from the
-contract unless --exploratory (outputs then labelled so). A brain_v3b test set needs --final, once per model. Under
+``confined`` (the default) runs each session's cells as an unprivileged uid of their own; the eval set, the outputs
+and the caches must then be closed to other users (chmod 700 on their directories), which a probe cell checks before
+any episode. ``bubblewrap`` jails the cells where the host allows user namespaces. It restarts itself without any
+credential in its environment and deletes the credential caches before reading an input, refuses to start while a
+credential, the gold boxes or the outputs are in reach of a cell, and refuses a run that differs from the contract
+unless --exploratory (outputs then labelled so). A brain_v3b test set needs --final, once per model. Under
 <out-root>/<run-id>/: <set>.predictions.jsonl, <set>.metrics.json (the contract inside), config.json, vllm.log and
 credentials.json; the process exits 1 when the run is invalid (any generation, request or episode error, or any
 request timeout). medimg/eval/hf_eval.py runs it on Hugging Face Jobs. Standard library only at module level.
@@ -35,7 +38,8 @@ logger = logging.getLogger(__name__)
 SERVED_NAME = "student"
 OUT_ROOT = "/runs/eval"
 SEALS = "sealed"
-SANDBOXES = ("local", "bubblewrap")
+# The keys of medimg.eval.seed_pass.SANDBOX_OPTIONS; the contract admits all but the unconfined ``local``.
+SANDBOXES = ("confined", "bubblewrap", "local")
 # Concurrent episodes per seed: on one H200 three seeds of 24 end no request on a timeout.
 CONCURRENCY = 24
 
@@ -69,6 +73,13 @@ def seal(out_root: pathlib.Path, model: str, run_id: str) -> pathlib.Path:
             f"{model} already had its final test run ({path.read_text()}); the test split is spent"
         ) from exists
     return path
+
+
+def require_seal(path: pathlib.Path, model: str, run_id: str) -> None:
+    """Raises ``SystemExit`` unless ``path`` is the seal a supervisor claimed for this model's final run."""
+    claimed = json.loads(path.read_text())
+    if (claimed["model"], claimed["run_id"]) != (model, run_id):
+        raise SystemExit(f"{path} seals {claimed}, not {model} run {run_id}")
 
 
 def _require_serving(terms: dict[str, Any], server_cmd: str) -> None:
@@ -185,10 +196,11 @@ def main() -> None:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--out-root", type=pathlib.Path, default=pathlib.Path(OUT_ROOT))
     parser.add_argument("--no-tools", action="store_true", help="one turn, no tool schema: the direct-grounding arm")
-    parser.add_argument("--sandbox", choices=SANDBOXES, default="local", help="where tool cells run")
+    parser.add_argument("--sandbox", choices=SANDBOXES, default="confined", help="where tool cells run")
     parser.add_argument("--concurrency", type=int, default=CONCURRENCY, help="concurrent episodes per seed")
     parser.add_argument("--final", action="store_true", help="the model's one run on the sealed brain_v3b test set")
     parser.add_argument("--exploratory", action="store_true", help="allow settings off the contract; label outputs")
+    parser.add_argument("--seal-claimed", type=pathlib.Path, help=argparse.SUPPRESS)
     terms = contract.load()
     sampling = terms["sampling"]
     parser.add_argument("--seeds", default=",".join(map(str, sampling["seeds"])), help="exploratory only")
@@ -206,6 +218,7 @@ def main() -> None:
     max_turns = args.max_turns or terms["modes"][mode]["max_turns"]
     settings = {
         "mode": mode,
+        "sandbox": args.sandbox,
         "seeds": seeds,
         "temperature": args.temperature,
         "top_p": args.top_p,
@@ -237,18 +250,29 @@ def main() -> None:
 
         hf_jobs.install_vllm_env()
     os.environ["HF_HUB_OFFLINE"] = "1"
-    evidence = credentials.require_credential_free()
     out.mkdir(parents=True, exist_ok=True)
+    cells = "none" if mode == "no_tools" else args.sandbox
+    evidence = credentials.require_credential_free(cells_share_this_user=cells == "local")
+    if cells in ("confined", "bubblewrap"):
+        from medimg.eval import seed_pass  # noqa: PLC0415  in the training image only
+
+        hf_home = os.environ.get("HF_HOME", str(pathlib.Path.home() / ".cache/huggingface"))
+        paths = sorted({str(set_dir), str(args.out_root), hf_home, "/runs", "/data", "/root", "/var/run/secrets"})
+        evidence["cell_probe"] = seed_pass.probe_cells(cells, paths)
+        if evidence["cell_probe"]["reach"]:
+            raise RuntimeError(f"a {cells} cell reaches: {'; '.join(evidence['cell_probe']['reach'])}")
     (out / "credentials.json").write_text(json.dumps(evidence, indent=1) + "\n")
     logger.info("credential-free: %s", json.dumps({k: v for k, v in evidence.items() if k != "environment_names"}))
-    if args.final:
+    if args.final and args.seal_claimed:
+        require_seal(args.seal_claimed, args.model, args.run_id)
+    elif args.final:
         logger.info("sealed: %s", seal(args.out_root, args.model, args.run_id))
 
     header = {
         "run_id": args.run_id,
         **model_id,
         "mode": mode,
-        "sandbox": "none" if mode == "no_tools" else args.sandbox,
+        "sandbox": cells,
         "eval_set": {**set_meta, "reference": args.eval_set, "split": kind},
         "contract": contract.record(terms, found, args.exploratory),
         "commit": os.environ.get("HALO_EVAL_COMMIT", "unknown"),

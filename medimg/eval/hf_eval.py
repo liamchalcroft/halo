@@ -1,8 +1,8 @@
 """The localiser eval (medimg.eval.eval_run) on one Hugging Face Jobs GPU, several runs in one job. The job's root
-process holds the Modal token, fetches inputs under /runs or /data from the Modal volumes (hub ids are left to the eval,
-which reads public repos without a token), and uploads each run's outputs back to halo-runs. Each eval runs as an
-unprivileged user under an environment without credentials, so neither it nor its tool cells can read the root
-process's environment or files.
+process holds the Modal token: it fetches inputs under /runs or /data from the Modal volumes (hub ids are left to the
+eval, which reads public repos without a token), closes the host to every uid but root, claims a final run's seal, and
+uploads what each run wrote. Each eval runs under an environment without credentials, its tool cells as unprivileged
+uids that can read neither root's processes nor the inputs, outputs or caches.
 
     python3 -m medimg.eval.hf_eval --eval-set /runs/eval-sets/brain_v3b-dev-300 \
         --run base-tools Qwen/Qwen3.5-4B tools --run base-direct Qwen/Qwen3.5-4B no_tools \
@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import pathlib
+import shutil
+import stat
 import subprocess
 import sys
 
@@ -23,17 +25,16 @@ from medimg.eval import contract, eval_run
 
 logger = logging.getLogger(__name__)
 
-EVAL_USER = "halo-eval"
-EVAL_UID = 2000
-EVAL_HOME = f"/home/{EVAL_USER}"
 MODES = {"tools": [], "no_tools": ["--no-tools"]}
+# Where an eval writes; only the regular files under it reach eval_run.OUT_ROOT and the volume.
+STAGING = "/runs/eval-staging"
 
 
 def _on_volume(reference: str) -> bool:
     return reference.startswith(tuple(f"{root}/" for root in hf_jobs.VOLUMES))
 
 
-def _eval_argv(spec: dict, run: dict) -> list[str]:
+def _eval_argv(spec: dict, run: dict, seal: pathlib.Path | None) -> list[str]:
     return [
         sys.executable,
         "-m",
@@ -45,15 +46,63 @@ def _eval_argv(spec: dict, run: dict) -> list[str]:
         "--run-id",
         run["run_id"],
         "--out-root",
-        eval_run.OUT_ROOT,
+        STAGING,
         *MODES[run["mode"]],
         *spec["args"],
+        *([f"--seal-claimed={seal}"] if seal else []),
     ]
+
+
+def publish(staging: pathlib.Path, dest: pathlib.Path) -> list[str]:
+    """Copy the regular files under ``staging`` to the same places under ``dest``, opening each without following a
+    link, so nothing an eval leaves there (a symlink, a device, a fifo) makes this process read or upload another file.
+    Returns what it skipped."""
+    skipped = []
+    dest.mkdir(parents=True, exist_ok=True)
+    for top, dirs, files in os.walk(staging):
+        for name in [*dirs, *files]:
+            source = pathlib.Path(top, name)
+            relative = source.relative_to(staging)
+            if stat.S_ISDIR(os.lstat(source).st_mode):
+                (dest / relative).mkdir(exist_ok=True)
+                continue
+            try:
+                fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                skipped.append(str(relative))
+                continue
+            with os.fdopen(fd, "rb") as src:
+                if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                    skipped.append(str(relative))
+                    continue
+                with open(dest / relative, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    if skipped:
+        logger.warning("left out of %s what is not a regular file: %s", dest, ", ".join(skipped))
+    return skipped
+
+
+def play(spec: dict, run: dict, env: dict[str, str]) -> int:
+    """One eval: root claims a final run's seal first and uploads it whatever the eval's outcome; the run's regular
+    files go from staging to eval_run.OUT_ROOT and the volume. Returns the eval's exit code."""
+    out_root = pathlib.Path(eval_run.OUT_ROOT)
+    seal = eval_run.seal(out_root, run["model"], run["run_id"]) if spec["final"] else None
+    try:
+        argv = _eval_argv(spec, run, seal)
+        logger.info("eval: %s", " ".join(argv))
+        code = subprocess.run(argv, env=env, cwd="/workspace").returncode
+        staged = pathlib.Path(STAGING, run["run_id"])
+        if staged.is_dir() and not staged.is_symlink():
+            publish(staged, out_root / run["run_id"])
+            hf_jobs.upload(str(out_root / run["run_id"]))
+    finally:
+        if seal:
+            hf_jobs.upload(str(seal))
+    return code
 
 
 def run_job() -> None:
     spec = hf_jobs.start_job("medimg.eval.eval_run")
-    out_root = pathlib.Path(eval_run.OUT_ROOT)
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         vllm_env = pool.submit(hf_jobs.install_vllm_env)
         for reference in sorted({spec["eval_set"], *(run["model"] for run in spec["runs"])}):
@@ -62,35 +111,15 @@ def run_job() -> None:
                 hf_jobs.fetch(reference)
         if spec["final"]:
             for run in spec["runs"]:
-                seal = eval_run.seal_path(out_root, run["model"])
+                seal = eval_run.seal_path(pathlib.Path(eval_run.OUT_ROOT), run["model"])
                 if hf_jobs.volume_exists(str(seal)):
                     hf_jobs.fetch(str(seal))
         vllm_env.result()
-    subprocess.run(
-        ["useradd", "--uid", str(EVAL_UID), "--create-home", "--home-dir", EVAL_HOME, EVAL_USER], check=True
-    )
-    for directory in (pathlib.Path(os.environ["HF_HOME"]).parent, out_root):
-        directory.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["chown", "-R", f"{EVAL_UID}:{EVAL_UID}", str(directory)], check=True)
-    env = {
-        **credentials.without_credentials(os.environ),
-        "HOME": EVAL_HOME,
-        "USER": EVAL_USER,
-        "HALO_EVAL_COMMIT": spec["commit"],
-    }
+    hf_jobs.lock_host_for_cells()
+    env = {**credentials.without_credentials(os.environ), "HALO_EVAL_COMMIT": spec["commit"]}
     env.pop(hf_jobs.SPEC_ENV)
     logger.info("this process holds %s; the eval gets none of them", ", ".join(credentials.held(os.environ)))
-    codes = {}
-    for run in spec["runs"]:
-        argv = _eval_argv(spec, run)
-        logger.info("as %s: %s", EVAL_USER, " ".join(argv))
-        setpriv = ["setpriv", f"--reuid={EVAL_UID}", f"--regid={EVAL_UID}", "--clear-groups", "--"]
-        codes[run["run_id"]] = subprocess.run([*setpriv, *argv], env=env, cwd="/workspace").returncode
-        if (out_root / run["run_id"]).exists():
-            hf_jobs.upload(str(out_root / run["run_id"]))
-        seal = eval_run.seal_path(out_root, run["model"])
-        if spec["final"] and seal.exists():
-            hf_jobs.upload(str(seal))
+    codes = {run["run_id"]: play(spec, run, env) for run in spec["runs"]}
     logger.info("exit codes: %s", json.dumps(codes))
     if any(codes.values()):
         sys.exit(1)
@@ -120,6 +149,7 @@ def submit(args: argparse.Namespace) -> None:
     if not args.exploratory:
         for mode in sorted({run["mode"] for run in runs}):
             settings = {
+                "sandbox": args.sandbox,
                 **{k: terms["sampling"][k] for k in ("temperature", "top_p", "top_k")},
                 "seeds": list(terms["sampling"]["seeds"]),
                 "mode": mode,
@@ -163,7 +193,7 @@ def main() -> None:
     )
     parser.add_argument("--eval-set", help="an eval-set directory under /runs or /data, or a public Hub dataset id")
     parser.add_argument("--concurrency", type=int, default=eval_run.CONCURRENCY, help="concurrent episodes per seed")
-    parser.add_argument("--sandbox", choices=eval_run.SANDBOXES, default="local")
+    parser.add_argument("--sandbox", choices=eval_run.SANDBOXES, default="confined")
     parser.add_argument("--final", action="store_true")
     parser.add_argument("--exploratory", action="store_true")
     parser.add_argument("--limit", type=int, default=0, help="exploratory only")

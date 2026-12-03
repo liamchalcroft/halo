@@ -25,8 +25,8 @@ def read_ids(relative: str) -> list[str]:
 
 
 def deviations(terms: dict[str, Any], settings: dict[str, Any]) -> list[str]:
-    """How ``settings`` (``mode``, ``seeds``, ``temperature``, ``top_p``, ``top_k``, ``max_turns``, ``limit``) and the
-    pinned files differ from ``terms``; empty for a run under the contract."""
+    """How ``settings`` (``mode``, ``sandbox``, ``seeds``, ``temperature``, ``top_p``, ``top_k``, ``max_turns``,
+    ``limit``) and the pinned files differ from ``terms``; empty for a run under the contract."""
     sampling = terms["sampling"]
     expected = {
         "seeds": list(sampling["seeds"]),
@@ -41,6 +41,9 @@ def deviations(terms: dict[str, Any], settings: dict[str, Any]) -> list[str]:
         for name, value in expected.items()
         if settings[name] != value
     ]
+    sandboxes = terms["modes"][settings["mode"]].get("sandboxes")
+    if sandboxes is not None and settings["sandbox"] not in sandboxes:
+        found.append(f"sandbox: {settings['sandbox']!r}, contract one of {sandboxes}")
     for relative, pinned in terms["pins"].items():
         actual = sha256(REPO / relative)
         if actual != pinned:
