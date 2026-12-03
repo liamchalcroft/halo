@@ -114,6 +114,8 @@ A non-finite reward or advantage fails the step on every rank.
 
 `mask_truncated_completions` is enforced here, not in TRL's generation path; the recipes leave it off.
 
+**Per-turn advantage weights.** An environment may write `trajectory.info["turn_advantage_weights"]` (`TURN_ADVANTAGE_WEIGHTS_KEY`): one finite positive weight per assistant turn, in order. On a train round each per-turn row's positive advantage is multiplied by its turn's weight before the trust-region masks and the token-mass balance; zero and negative advantages are left as they are, so a success's credit moves between its turns while a failure is pushed down evenly. A valid episode whose list is not one finite positive weight per assistant turn is recorded on the batch fence, as is any weighted episode under `train_on_sampled_tokens: false` (one row per episode leaves no turn to weigh). Without the key, the path is unchanged. `brain_localiser`'s sham-observation turn credit writes it (`medimg/env/causal_credit.py`).
+
 ### Token-mass balance
 
 `balance_token_mass` (default off, on in the code-contests recipes) cancels each generation round's net push on the sampled tokens.

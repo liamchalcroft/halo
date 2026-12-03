@@ -1,9 +1,11 @@
 """The ``brain_localiser`` environment: one 2D brain MRI slice on the first user turn, a sandboxed ``python`` tool over
 the full-resolution slice whose executed reads are credited as inspections, and the reward
 R = outcome_weight * O_cal + evidence_weight * E of :mod:`medimg.env.rewards`. Coverage, bilateral search, satisfaction
-of search and per-turn credit (``info["turn_credit"]``) are logged, never rewarded. Gold boxes stay in the host's
+of search and per-turn credit (``info["turn_credit"]``) are logged, never rewarded; ``causal_credit`` scores
+each search turn's Delta_t on the rollout server (:mod:`medimg.env.causal_credit`). Gold boxes stay in the host's
 context, never in the sandbox, and the sandbox must confine its program unless the run opts out."""
 
+import asyncio
 import base64
 import io
 import logging
@@ -11,11 +13,12 @@ import os
 import time
 from typing import Any
 
+import aiohttp
 import numpy as np
 from PIL import Image
 
 from halo.config_validation import require_bool, require_finite
-from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY
+from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY, TURN_ADVANTAGE_WEIGHTS_KEY
 from halo.env import env_str
 from halo.environments.episodes.episode_keys import (
     COMPLETED_KEY,
@@ -35,6 +38,15 @@ from halo.environments.sandbox.repl import format_sandbox_repl_output
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
 from medimg.credentials import CREDENTIAL_ENV_VARS
 from medimg.env import epistemic, rewards, tools
+from medimg.env.causal_credit import (
+    REQUEST_TIMEOUT,
+    Post,
+    answer_target,
+    causal_turn_weights,
+    json_poster,
+    turn_deltas,
+    validate_causal_credit,
+)
 from medimg.env.confined_sandbox import ConfinedCellSandbox
 
 logger = logging.getLogger(__name__)
@@ -168,7 +180,9 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
     run's ``context_fields``. The objective is ``outcome_weight * O_cal + evidence_weight * E``, O_cal being the outcome
     less ``calibration_weight`` times the answer's Brier score; ``evidence_weight: 0`` with ``outcome_weight: 1`` is the
     outcome-only arm. ``tools: false`` is the tool-free arm: no tool schema, no sandbox, :data:`DIRECT_SYSTEM_PROMPT`,
-    the answer graded alike."""
+    the answer graded alike. ``causal_credit: log`` scores Delta_t at settlement and logs it, ``train`` also writes the
+    per-turn weights the trainer applies to positive advantages; y* is the episode's own answer, or with
+    ``causal_credit_target: gold`` the gold boxes (an ablation that puts labels into the scoring forward)."""
 
     DEFAULT_MAX_TURNS = 8
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
@@ -190,9 +204,16 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         sandbox_options: dict | None = None,
         allow_unisolated_sandbox: bool = False,
         tools: bool = True,
+        causal_credit: str = "off",
+        causal_credit_server_url: str | None = None,
+        causal_credit_temperature: float = 0.1,
+        causal_credit_target: str = "own",
         **kwargs,
     ):
         require_bool(type(self).__name__, allow_unisolated_sandbox=allow_unisolated_sandbox, tools=tools)
+        validate_causal_credit(
+            causal_credit, causal_credit_server_url, causal_credit_temperature, causal_credit_target, tools
+        )
         require_finite(
             type(self).__name__,
             ge=0,
@@ -255,6 +276,10 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         self.unexamined_negative_credit = unexamined_negative_credit
         self.calibration_weight = calibration_weight
         self.code_timeout = code_timeout
+        self.causal_credit = causal_credit
+        self.causal_credit_server_url = causal_credit_server_url
+        self.causal_credit_temperature = causal_credit_temperature
+        self.causal_credit_target = causal_credit_target
         self._slices: dict[int, tuple[np.ndarray, rewards.Anatomy, bool]] = {}
         self._sessions: dict[int, SandboxSession] = {}
 
@@ -267,9 +292,14 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         return metrics
 
     async def settle_async(self, episode_ids: list[int]) -> None:
-        """Logs the seconds each episode waited for its external reward terms as ``outcome/settle_seconds``."""
+        """Logs the seconds each episode waited for its external reward terms and its causal credit as
+        ``outcome/settle_seconds``."""
         start = time.monotonic()
         await super().settle_async(episode_ids)
+        if self.causal_credit != "off":
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as session:
+                post = json_poster(session, self.causal_credit_server_url)
+                await asyncio.gather(*(self._credit_episode(post, t) for t in self._episodes(episode_ids)))
         seconds = time.monotonic() - start
         for trajectory in self._episodes(episode_ids):
             trajectory.info["localiser_metrics"]["settle_seconds"] = seconds
@@ -281,6 +311,47 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         if self._owns_sandbox:
             self.sandbox.close()
         super().close()
+
+    async def _credit_episode(self, post: Post, trajectory: Trajectory) -> None:
+        """An answered episode with a search turn gets ``info["causal_credit"]`` (Delta_t and the weights) and the
+        ``causal_*`` metrics, and under ``train`` the weights as ``TURN_ADVANTAGE_WEIGHTS_KEY``. One the server fails
+        to score keeps uniform credit and logs ``causal_scored`` 0."""
+        info = trajectory.info
+        target = self._causal_target(trajectory)
+        if target is None or len(info["turn_credit"]["tokens"]) < 2:
+            return
+        turn_tokens = info["turn_credit"]["tokens"]
+        messages = [m.to_dict(include_thinking=True) for m in self.observation_view(trajectory.messages)]
+        level = {} if trajectory.reasoning_effort is None else {"reasoning_effort": trajectory.reasoning_effort}
+        metrics = info["localiser_metrics"]
+        try:
+            deltas = await turn_deltas(post, messages, self.get_tools_schema(), target, level)
+        except (aiohttp.ClientError, TimeoutError, RuntimeError, KeyError, ValueError) as e:
+            logger.warning("causal_credit: the rollout server did not score an episode (%s: %s)", type(e).__name__, e)
+            metrics["causal_scored"] = 0.0
+            return
+        weights = None
+        if None not in turn_tokens:
+            weights = causal_turn_weights(
+                [*deltas, None], turn_tokens, len(deltas), temperature=self.causal_credit_temperature
+            )
+            metrics["causal_weight_spread"] = max(weights) - min(weights)
+            if self.causal_credit == "train":
+                info[TURN_ADVANTAGE_WEIGHTS_KEY] = weights
+        info["causal_credit"] = {"delta": deltas, "weights": weights}
+        metrics.update(
+            causal_scored=1.0, causal_delta_mean=float(np.mean(deltas)), causal_delta_std=float(np.std(deltas))
+        )
+
+    def _causal_target(self, trajectory: Trajectory) -> str | None:
+        """y*, or None for an episode that gave no answer to score."""
+        if not trajectory.info.get(COMPLETED_KEY):
+            return None
+        if self.causal_credit_target == "gold":
+            gold = rewards.xywh_to_xyxy(trajectory.info[CONTEXT_KEY][self.gold_field] or [])
+            return answer_target(rewards.Answer(gold, np.ones(len(gold)), True))
+        answer = rewards.parse_answer(trajectory.info.get("final_response", ""))
+        return None if answer is None else answer_target(answer)
 
     def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
         trajectory = super()._reset_single(prompt, context)

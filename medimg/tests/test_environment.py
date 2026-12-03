@@ -17,13 +17,15 @@ if not sys.platform.startswith("linux"):
 
 from PIL import Image
 
-from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY, EnvironmentConfig
+from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY, TURN_ADVANTAGE_WEIGHTS_KEY, EnvironmentConfig
 from halo.environments.episodes.episode_keys import SOLVE_RATE_KEY, TASK_IMAGES_KEY
 from halo.environments.episodes.episode_scoring import EpisodeScoringMixin
 from halo.environments.registry import build_environment
-from medimg.env import environment, epistemic, tools
+from medimg.env import environment, epistemic, rewards, tools
+from medimg.env.causal_credit import answer_target, causal_turn_weights
 from medimg.env.environment import BrainLocaliserEnvironment, decode_slice
 from medimg.tests.brains import synthetic_brain
+from medimg.tests.test_causal_credit import FakeServer
 
 LESION = (150, 200, 180, 230)
 
@@ -415,3 +417,96 @@ def test_settlement_time_is_logged_per_episode(env, monkeypatch):
     )
     asyncio.run(env.settle_async([episode_id]))
     assert env.rollout_metrics(step.trajectory)["outcome/settle_seconds"] >= 0.05
+
+
+# causal_credit
+
+CAUSAL_TURNS = [
+    ("", tool_turn("print(crop_stats(140, 190, 190, 240))", tokens=40)),
+    ("", tool_turn("print(focal_anomalies())", tokens=120)),
+    (answer([LESION]), {"token_ids": [0] * 30}),
+]
+
+
+def digit_logprob(messages: list[dict]) -> float:
+    """A fake answer log-prob that moves with the digits of the context's observations."""
+    digits = sum(int(c) for m in messages if m["role"] == "tool" for c in m["content"] if c.isdigit())
+    return -1.0 - (digits % 89) / 100
+
+
+def credited(monkeypatch, server: FakeServer, turns=CAUSAL_TURNS, **kwargs):
+    """One episode of ``turns`` settled with ``causal_credit`` scored against ``server``: its trajectory and metrics."""
+    monkeypatch.setattr(environment, "json_poster", lambda session, url: server.post)
+    env = build(causal_credit_server_url="http://fake:8000", **kwargs)
+    episode_id, step = run_episode(env, turns)
+    asyncio.run(env.settle_async([episode_id]))
+    metrics = env.rollout_metrics(step.trajectory)
+    env.close()
+    return step.trajectory, metrics
+
+
+def chat_requests(server: FakeServer) -> list[dict]:
+    return [body for path, body in server.requests if path == "/v1/chat/completions"]
+
+
+def test_causal_credit_off_makes_no_request_and_writes_nothing(env, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("causal_credit: off reached the server")
+
+    monkeypatch.setattr(environment.aiohttp, "ClientSession", refuse)
+    monkeypatch.setattr(environment, "json_poster", refuse)
+    episode_id, step = run_episode(env, CAUSAL_TURNS)
+    asyncio.run(env.settle_async([episode_id]))
+    assert TURN_ADVANTAGE_WEIGHTS_KEY not in step.trajectory.info and "causal_credit" not in step.trajectory.info
+    assert not [name for name in env.rollout_metrics(step.trajectory) if "causal" in name]
+
+
+def test_causal_credit_train_writes_mass_conserving_weights_from_the_scored_gaps(monkeypatch):
+    server = FakeServer(digit_logprob)
+    trajectory, metrics = credited(monkeypatch, server, causal_credit="train", causal_credit_temperature=0.02)
+    deltas = trajectory.info["causal_credit"]["delta"]
+    weights = trajectory.info[TURN_ADVANTAGE_WEIGHTS_KEY]
+    assert len(deltas) == 2 and deltas[0] != deltas[1]
+    assert weights == causal_turn_weights([*deltas, None], [40, 120, 30], 2, temperature=0.02)
+    assert 40 * weights[0] + 120 * weights[1] == pytest.approx(160) and weights[2] == 1.0
+    assert metrics["outcome/causal_scored"] == 1.0
+    assert metrics["outcome/causal_delta_mean"] == pytest.approx(np.mean(deltas))
+    assert metrics["outcome/causal_delta_std"] == pytest.approx(np.std(deltas))
+    requests = chat_requests(server)
+    assert len(requests) == 4
+    own = answer_target(rewards.parse_answer(answer([LESION])))
+    assert all(body["messages"][-1]["content"] == own for body in requests)
+    assert requests[0]["messages"][0] == {"role": "system", "content": environment.SYSTEM_PROMPT}
+    assert requests[0]["tools"][0]["function"]["name"] == "python"
+
+
+def test_causal_credit_log_scores_and_logs_but_leaves_training_alone(monkeypatch):
+    trajectory, metrics = credited(monkeypatch, FakeServer(digit_logprob), causal_credit="log")
+    assert TURN_ADVANTAGE_WEIGHTS_KEY not in trajectory.info
+    assert len(trajectory.info["causal_credit"]["weights"]) == 3
+    assert metrics["outcome/causal_scored"] == 1.0 and "outcome/causal_delta_std" in metrics
+
+
+def test_a_server_failure_keeps_uniform_credit_and_logs_it_unscored(monkeypatch):
+    trajectory, metrics = credited(monkeypatch, FakeServer(digit_logprob, fail=True), causal_credit="train")
+    assert TURN_ADVANTAGE_WEIGHTS_KEY not in trajectory.info
+    assert metrics["outcome/causal_scored"] == 0.0 and "outcome/causal_delta_mean" not in metrics
+
+
+def test_the_gold_target_scores_the_gold_boxes_at_full_confidence(monkeypatch):
+    server = FakeServer(digit_logprob)
+    credited(monkeypatch, server, causal_credit="log", causal_credit_target="gold")
+    gold = answer_target(rewards.Answer(np.array([LESION], float), np.ones(1), True))
+    assert all(body["messages"][-1]["content"] == gold for body in chat_requests(server))
+
+
+def test_an_episode_that_answers_without_searching_sends_nothing(monkeypatch):
+    server = FakeServer(digit_logprob)
+    trajectory, metrics = credited(monkeypatch, server, turns=CAUSAL_TURNS[-1:], causal_credit="train")
+    assert server.requests == [] and TURN_ADVANTAGE_WEIGHTS_KEY not in trajectory.info
+    assert "outcome/causal_scored" not in metrics
+
+
+def test_causal_credit_without_a_server_url_is_refused():
+    with pytest.raises(ValueError, match="needs causal_credit_server_url"):
+        build(causal_credit="train")

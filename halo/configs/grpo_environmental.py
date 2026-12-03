@@ -47,6 +47,9 @@ _ROLLOUT_SERVER_KEYS = frozenset({"url", "group_port", "group_host", "node"})
 # The ``trajectory.info`` key an environment writes its OPD hints under: per gate mode, one entry per assistant turn in
 # order, the privileged hint the teacher reads before that turn or None where the turn is not distilled.
 EPISTEMIC_HINTS_KEY = "epistemic_hints"
+# The ``trajectory.info`` key an environment writes per-turn credit under: one finite positive weight per assistant turn
+# in order, the factor a positive advantage takes on that turn's row.
+TURN_ADVANTAGE_WEIGHTS_KEY = "turn_advantage_weights"
 
 # Which hint list of ``EPISTEMIC_HINTS_KEY`` the OPD teacher reads; "off" builds no teacher.
 EpistemicGateMode = Literal["off", "evidence", "all_turns"]

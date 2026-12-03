@@ -2,13 +2,14 @@
 it, or under ``train_on_sampled_tokens`` one row per assistant turn over the engine's own ids."""
 
 import logging
+import math
 from collections.abc import Sequence
 from functools import cached_property
 from typing import NamedTuple, get_args
 
 import torch
 
-from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY, EpistemicGateMode
+from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY, TURN_ADVANTAGE_WEIGHTS_KEY, EpistemicGateMode
 from halo.data.chat_render import resolve_template_conversation
 from halo.data.vlm_render import decode_image
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
@@ -47,7 +48,8 @@ class TurnRow(NamedTuple):
     """One training row; ``negative_only`` tags an untrainable turn's row, kept in the loss only under a negative
     advantage so the turn takes the failure signal and is never rewarded. An image row carries its task images' pixels
     and patch grid, whose placeholders its prompt ids hold. A row the epistemic OPD term distills carries its prompt
-    with the environment's hint spliced in as ``teacher_prompt_ids``."""
+    with the environment's hint spliced in as ``teacher_prompt_ids``. ``advantage_weight`` is the factor its
+    environment gives a positive advantage on this turn."""
 
     prompt_ids: torch.Tensor
     completion_ids: torch.Tensor
@@ -59,6 +61,7 @@ class TurnRow(NamedTuple):
     pixel_values: torch.Tensor | None = None
     image_grid_thw: torch.Tensor | None = None
     teacher_prompt_ids: torch.Tensor | None = None
+    advantage_weight: float = 1.0
 
 
 class TaskVision(NamedTuple):
@@ -165,6 +168,16 @@ class TrajectoryTokenizeMixin:
             else single_trajectory_row(self._tokenize_trajectory(result))
             for result in rollout_results
         ]
+        if (
+            not self.async_config.train_on_sampled_tokens
+            and any(r.trajectory and TURN_ADVANTAGE_WEIGHTS_KEY in r.trajectory.info for r in rollout_results)
+            and self.model.training
+        ):
+            self._batch_errors.record(
+                f"An environment wrote {TURN_ADVANTAGE_WEIGHTS_KEY}, which weigh per-turn rows, but "
+                "train_on_sampled_tokens is off: each episode trains as one row and the weights would go unapplied. "
+                "Set train_on_sampled_tokens: true, or turn the environment's turn credit off."
+            )
         untrainable_turns = sum(
             m.role == "assistant" and m.untrainable
             for r in rollout_results
@@ -217,6 +230,23 @@ class TrajectoryTokenizeMixin:
                 f"{'no' if hints is None else len(hints)} {EPISTEMIC_HINTS_KEY}[{mode!r}] entries: the environment "
                 f"must write one hint (or None) per assistant turn into trajectory.info. Use an environment that "
                 f"writes them, or set epistemic_gate_mode: off."
+            )
+        return None
+
+    def _turn_advantage_weights(self, result: RolloutResult) -> list[float] | None:
+        """The environment's weight per assistant turn on a train round, or ``None`` where it wrote none. A valid
+        episode whose list is not one finite positive weight per assistant turn is recorded on the fence: its credit
+        would land on the wrong turns or flip an advantage's sign."""
+        weights = result.trajectory.info.get(TURN_ADVANTAGE_WEIGHTS_KEY)
+        if weights is None or not self.model.training:
+            return None
+        turns = sum(m.role == "assistant" for m in result.trajectory.messages)
+        if len(weights) == turns and all(isinstance(w, int | float) and math.isfinite(w) and w > 0 for w in weights):
+            return [float(w) for w in weights]
+        if result.counts_toward_baseline:
+            self._batch_errors.record(
+                f"An episode of {turns} assistant turns carries {len(weights)} {TURN_ADVANTAGE_WEIGHTS_KEY} "
+                f"({weights}): the environment must write one finite positive weight per assistant turn."
             )
         return None
 
@@ -291,6 +321,7 @@ class TrajectoryTokenizeMixin:
         template_kwargs = self._template_kwargs(traj)
         vision = None if self._vision_processor is None else self._task_vision(traj)
         hints = None if self._epistemic_gate_mode == "off" else self._turn_hints(result)
+        weights = self._turn_advantage_weights(result)
         rows: list[TurnRow] = []
         turn = -1
         for idx, m in enumerate(messages):
@@ -336,6 +367,8 @@ class TrajectoryTokenizeMixin:
                 row = self._sampled_turn_row(m, prompt_ids)
                 if hints is not None and hints[turn] is not None:
                     row = row._replace(teacher_prompt_ids=self._hinted_prompt_ids(row.prompt_ids, hints[turn]))
+                if weights is not None:
+                    row = row._replace(advantage_weight=weights[turn])
                 rows.append(row if vision is None else self._with_task_vision(result, row, vision))
         return rows or single_trajectory_row(self._masked_trajectory_tensors())
 

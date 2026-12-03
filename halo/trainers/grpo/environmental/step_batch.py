@@ -108,6 +108,8 @@ class StepRows:
     topk_ids: torch.Tensor | None = None
     topk_logps: torch.Tensor | None = None
     vision: dict[str, Any] | None = None
+    # ``[rows]``, the factor each row's positive advantage takes; None when every row's is 1.
+    advantage_weights: torch.Tensor | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -230,7 +232,7 @@ class StepBatchMixin:
 
         num_generations = self.num_generations if mode == "train" else self.num_generations_eval
         episode_state, traj_advantages, local_advantages = self._step_advantages(
-            rewards, batch_rows, num_padding, num_generations, mode
+            rewards, batch_rows, num_padding, num_generations, mode, step.advantage_weights
         )
         scores = self._apply_opsm_stage(scores, local_advantages)
         gathered_rewards, gathered_state = gather(rewards), gather(episode_state)
@@ -374,6 +376,7 @@ class StepBatchMixin:
         if k is not None:
             topk_ids, topk_logps = _stack_candidates(rows, completion_ids.size(1), k, device)
         prompt_completion_ids = torch.cat([prompt_ids, completion_ids], dim=1)
+        weights = [row.advantage_weight for row in rows]
         return StepRows(
             prompt_ids=prompt_ids,
             completion_ids=completion_ids,
@@ -389,6 +392,7 @@ class StepBatchMixin:
             topk_ids=topk_ids,
             topk_logps=topk_logps,
             vision=self._stack_vision_inputs(rows, prompt_completion_ids, device),
+            advantage_weights=None if all(w == 1.0 for w in weights) else torch.tensor(weights, device=device),
         )
 
     def _stack_vision_inputs(
@@ -594,10 +598,18 @@ class StepBatchMixin:
         return logps if order is None else logps[torch.argsort(order)]
 
     def _step_advantages(
-        self, rewards: torch.Tensor, rows: TrajectoryRowMap, num_padding: int, num_generations: int, mode: str
+        self,
+        rewards: torch.Tensor,
+        rows: TrajectoryRowMap,
+        num_padding: int,
+        num_generations: int,
+        mode: str,
+        advantage_weights: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The state is 1 valid, 0 invalid, -1 an eval round's padding. Under ``use_maxrl`` the divisor is the
-        valid members' mean (``normalizer="mean"``), and its non-negative check runs on every rank together."""
+        valid members' mean (``normalizer="mean"``), and its non-negative check runs on every rank together. A row's
+        positive advantage takes its ``advantage_weights`` entry, so a success's credit moves between its turns while a
+        failure is pushed down evenly."""
         episode_state = F.pad(
             rollout_valid_mask(rows.rollout_results, rewards.device).to(torch.int8), (0, num_padding), value=-1
         )
@@ -614,7 +626,12 @@ class StepBatchMixin:
         if maxrl and mode == "train":
             zero_mean = maxrl_zero_mean_groups(rewards, num_generations, valid_mask=valid)
             self._world_metrics.fraction(MAXRL_ZERO_MEAN_GROUP_FRAC_KEY, zero_mean.sum(), zero_mean.numel())
-        return episode_state, traj_advantages, rows.to_rows(traj_advantages)
+        local_advantages = rows.to_rows(traj_advantages)
+        if advantage_weights is not None:
+            local_advantages = torch.where(
+                local_advantages > 0, local_advantages * advantage_weights, local_advantages
+            )
+        return episode_state, traj_advantages, local_advantages
 
     def _track_empty_rollout_step(self, rollout_results: list[RolloutResult], gathered_valid: torch.Tensor) -> None:
         """Warn on a step where no episode in the world survived, and raise on the :data:`EMPTY_ROLLOUT_STEP_LIMIT`-th
