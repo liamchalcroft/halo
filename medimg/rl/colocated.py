@@ -33,36 +33,18 @@ PROBE_TEXT = (
     "Answer: From 9:40 to 13:05 is 3 hours and 25 minutes, which is 205 minutes."
 )
 
-# What a cell can reach: its environment's names, and whether /proc/1/environ, /runs (the gold boxes) and a socket open.
-PROBE_CELL = """
-import os, socket, numpy, scipy.ndimage
-def attempt(action):
-    try:
-        action()
-        return "open"
-    except OSError as error:
-        return type(error).__name__
-print({"env": sorted(os.environ), "numpy": numpy.__version__, "proc1": attempt(lambda: open("/proc/1/environ").read()),
-       "runs": attempt(lambda: os.listdir("/runs")), "socket": attempt(socket.socket)})
-"""
-# Builds the config's sandbox as BrainLocaliserEnvironment does and runs PROBE_CELL (argv[2]) on it. It fails on a
-# credential's name in the cell's environment, and for a confined cell on anything PROBE_CELL finds open.
+# Builds the config's sandbox as BrainLocaliserEnvironment does (a confined one checks its host as it starts) and runs
+# one cell on it, which must import the cell library and find no credential named in its environment.
 SANDBOX_PROBE = """
-import ast, sys, yaml
+import sys, yaml
 from medimg.credentials import is_credential
-from medimg.env.confined_sandbox import ConfinedCellSandbox
 from medimg.env.environment import build_cell_sandbox
 kwargs = yaml.safe_load(open(sys.argv[1])).get("environment_kwargs") or {}
 sandbox = build_cell_sandbox(kwargs.get("sandbox_backend"), kwargs.get("sandbox_url"), kwargs.get("sandbox_options"))
-result = sandbox.run(sys.argv[2])
+result = sandbox.run("import os, numpy, scipy.ndimage; print(*sorted(os.environ))")
 sandbox.close()
 print("[sandbox]", type(sandbox).__name__, repr(result)[:600])
-found = ast.literal_eval(result.stdout.strip()) if result.ok else {}
-leaks = [name for name in found.get("env", []) if is_credential(name)]
-if isinstance(sandbox, ConfinedCellSandbox):
-    leaks += [key for key in ("proc1", "runs", "socket") if found[key] == "open"]
-print("[sandbox] reachable:", leaks or "nothing")
-sys.exit(1 if not result.ok or leaks else 0)
+sys.exit(0 if result.ok and not any(is_credential(name) for name in result.stdout.split()) else 1)
 """
 
 # The no-fabric NCCL recipe from docker-compose.vllm.yml, pinned to loopback: both halves live in this container.
@@ -123,7 +105,7 @@ def run_colocated(
     config = str(out / "config.yaml")
     pathlib.Path(config).write_text(yaml.safe_dump(cfg, sort_keys=False))
     model = model or cfg["model_name_or_path"]
-    subprocess.run(["python", "-c", SANDBOX_PROBE, config, PROBE_CELL], cwd="/workspace", timeout=600, check=True)
+    subprocess.run(["python", "-c", SANDBOX_PROBE, config], cwd="/workspace", timeout=600, check=True)
 
     trainer_gpus = ",".join(str(i) for i in range(gpus - 1))
     server_gpu = str(gpus - 1)

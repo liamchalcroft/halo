@@ -20,6 +20,7 @@ import os
 import pathlib
 
 from medimg import hf_jobs
+from medimg.env.host_lockdown import lock_host_for_cells
 from medimg.rl.colocated import TILELANG_INSTALL, VLLM_ARGS, WANDB_PROJECT, run_colocated
 from medimg.vllm_server import CHAT_TEMPLATE
 
@@ -56,7 +57,7 @@ def run_job() -> None:
         vllm_env = pool.submit(hf_jobs.install_vllm_env)
         _fetch_inputs(cfg, model)
         vllm_env.result()
-    hf_jobs.lock_host_for_cells()
+    lock_host_for_cells()
     out = pathlib.Path("/runs", spec["run_name"])
     # The trainer inherits this process's environment; the vLLM server's is built clean (vllm_server.server_env).
     os.environ.update(hf_jobs.modal_secret_env(spec["modal_secret_env"]))

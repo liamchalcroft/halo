@@ -15,10 +15,10 @@ if not sys.platform.startswith("linux") or os.geteuid() != 0:
 
 from halo.configs.grpo_environmental import EnvironmentConfig
 from halo.environments.registry import build_environment
-from medimg import hf_jobs
 from medimg.credentials import CREDENTIAL_ENV_VARS
 from medimg.env import environment
-from medimg.env.confined_sandbox import CELL_IDS, CELL_PROCESS_LIMIT, ConfinedCellSandbox
+from medimg.env.confined_sandbox import CELL_IDS, CELL_PROCESS_LIMIT, ConfinedCellSandbox, live_pids
+from medimg.env.host_lockdown import find_open_dirs, lock_host_for_cells
 from medimg.tests.test_environment import found_lesion_after
 
 CANARY = "canary-not-a-real-key"
@@ -39,8 +39,21 @@ def attempt(action):
 
 
 @pytest.fixture
-def sandbox():
-    built = environment.build_cell_sandbox("local", None, {"drop_privileges": True})
+def locked_dir():
+    """A directory the host closed to every uid but root, standing in for /runs: the container's own /tmp and the
+    rest of CELL_DENIED_DIRS stay as the image left them."""
+    path = tempfile.mkdtemp(dir="/run")
+    yield path
+    os.rmdir(path)
+
+
+def confined_options(locked_dir: str) -> dict:
+    return {"drop_privileges": True, "denied_dirs": [locked_dir]}
+
+
+@pytest.fixture
+def sandbox(locked_dir):
+    built = environment.build_cell_sandbox("local", None, confined_options(locked_dir))
     yield built
     built.close()
 
@@ -68,7 +81,7 @@ def root_dir():
     path = tempfile.mkdtemp(dir="/run")
     os.chmod(path, 0o755)
     yield path
-    hf_jobs.lock_host_for_cells((path,))
+    lock_host_for_cells((path,))
     for name in os.listdir(path):
         os.remove(os.path.join(path, name))
     os.rmdir(path)
@@ -123,8 +136,16 @@ def test_the_job_lockdown_closes_a_readable_input_directory(sandbox, root_dir):
     os.chmod(rows, 0o644)
     probe = f"print({{'list': attempt(lambda: __import__('os').listdir({root_dir!r})), 'read': attempt(lambda: open({rows!r}).read())}})"
     assert found(sandbox, probe) == {"list": "open", "read": "open"}
-    hf_jobs.lock_host_for_cells((root_dir,))
+    lock_host_for_cells((root_dir,))
     assert found(sandbox, probe) == {"list": "PermissionError", "read": "PermissionError"}
+
+
+def test_the_lockdown_takes_a_directory_an_untarred_archive_gave_another_uid(root_dir):
+    os.chown(root_dir, 501, 501)
+    os.chmod(root_dir, 0o700)
+    assert find_open_dirs((root_dir,)) == [root_dir]
+    lock_host_for_cells((root_dir,))
+    assert find_open_dirs((root_dir,)) == []
 
 
 def test_a_cell_cannot_write_outside_its_working_directory(sandbox, root_dir):
@@ -140,7 +161,7 @@ def test_a_cell_cannot_write_outside_its_working_directory(sandbox, root_dir):
         assert {writes[path] for path in targets} == {"PermissionError"} and writes["here"] == "open"
         # A world-writable directory takes the cell's writes until the job closes it, as it does /tmp and /dev/shm.
         assert writes[f"{shared}/x"] == "open"
-        hf_jobs.lock_host_for_cells((shared,))
+        lock_host_for_cells((shared,))
         again = found(sandbox, f"print({{'shared': attempt(lambda: open({shared + '/y'!r}, 'w').write('x'))}})")
         assert again == {"shared": "PermissionError"}
     finally:
@@ -159,6 +180,28 @@ def test_a_cell_cannot_open_a_socket_or_touch_a_keyring(sandbox):
     assert {reached[key] for key in ("inet", "inet6", "unix")} == {"PermissionError"}
     if os.uname().machine == "x86_64":
         assert reached["keyctl"] == (-1, 1)  # EPERM from the filter, not ENOSYS or a key
+
+
+def test_a_cell_that_leaves_its_process_group_does_not_outlive_its_run(sandbox):
+    detach = "import os, time\nif os.fork() == 0:\n    os.setsid()\n    time.sleep(60)\n    os._exit(0)\nprint('left')"
+    with sandbox.open_session() as session:
+        assert session.run(detach).stdout.strip() == "left"
+        assert live_pids(session.workspace.owner.uid) == []
+
+
+def test_a_sandbox_refuses_a_host_that_left_a_denied_directory_open(root_dir):
+    with pytest.raises(RuntimeError, match=root_dir):
+        environment.build_cell_sandbox("local", None, confined_options(root_dir))
+
+
+def test_a_sandbox_refuses_a_host_where_a_cell_can_read_a_credential_file(locked_dir, root_dir, monkeypatch):
+    netrc = os.path.join(root_dir, ".netrc")
+    with open(netrc, "w") as file:
+        file.write(f"machine api.wandb.ai password {CANARY}")
+    os.chmod(netrc, 0o644)
+    monkeypatch.setenv("HOME", root_dir)
+    with pytest.raises(RuntimeError, match=r"\.netrc"):
+        environment.build_cell_sandbox("local", None, confined_options(locked_dir))
 
 
 def test_a_cell_past_its_time_limit_is_killed(sandbox):
@@ -185,8 +228,8 @@ def test_a_cell_cannot_fork_past_its_process_limit(sandbox):
     assert forks["children"] < CELL_PROCESS_LIMIT
 
 
-def test_the_environment_runs_confined_cells_with_credentials_present(credentials):
-    kwargs = {"sandbox_backend": "local", "sandbox_options": {"drop_privileges": True}}
+def test_the_environment_runs_confined_cells_with_credentials_present(credentials, locked_dir):
+    kwargs = {"sandbox_backend": "local", "sandbox_options": confined_options(locked_dir)}
     config = EnvironmentConfig(environment_type="brain_localiser", environment_kwargs=kwargs)
     env = build_environment("brain_localiser", config.to_env_config())
     try:
