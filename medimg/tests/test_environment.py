@@ -250,27 +250,48 @@ def test_unisolated_sandbox_is_refused_when_a_credential_is_present(monkeypatch,
         build()
 
 
-def test_modal_options_keep_a_named_image_and_pass_other_backends_through(monkeypatch):
-    assert environment.resolve_sandbox_options("local", {"cpu": 2}) == {"cpu": 2}
-    assert environment.resolve_sandbox_options("modal", {"image": "registry/tag"}) == {
+@pytest.fixture
+def factory_kwargs(monkeypatch):
+    """``build_cell_sandbox`` returns the keywords it would build Halo's backend with."""
+    monkeypatch.setattr(environment, "build_sandbox", lambda **kwargs: kwargs)
+
+
+def test_modal_options_keep_a_named_image_and_pass_other_backends_through(monkeypatch, factory_kwargs):
+    assert environment.build_cell_sandbox("local", None, {"cpu": 2}) == {"backend": "local", "url": None, "cpu": 2}
+    assert environment.build_cell_sandbox("modal", None, {"image": "registry/tag"}) == {
+        "backend": "modal",
+        "url": None,
         **environment.MODAL_CELL_SANDBOX,
         "image": "registry/tag",
     }
     monkeypatch.setattr(environment, "build_modal_image", lambda: "built")
     monkeypatch.setenv("HALO_SANDBOX_BACKEND", "modal")
-    assert environment.resolve_sandbox_options(None, None) == {**environment.MODAL_CELL_SANDBOX, "image": "built"}
+    assert environment.build_cell_sandbox(None, None, None) == {
+        "backend": None,
+        "url": None,
+        **environment.MODAL_CELL_SANDBOX,
+        "image": "built",
+    }
 
 
-def test_modal_cells_default_to_one_quarter_core_and_512_mib_and_a_run_overrides_them():
-    resolved = environment.resolve_sandbox_options("modal", {"image": "x", "cpu": 1.0, "memory_mb": 2048})
+def test_modal_cells_default_to_one_quarter_core_and_512_mib_and_a_run_overrides_them(factory_kwargs):
+    resolved = environment.build_cell_sandbox("modal", None, {"image": "x", "cpu": 1.0, "memory_mb": 2048})
     assert resolved == {
+        "backend": "modal",
+        "url": None,
         "image": "x",
         "cpu": 1.0,
         "memory_mb": 2048,
         "memory_limit_mb": 512,
         "compile_memory_limit_mb": 512,
     }
-    assert environment.resolve_sandbox_options("modal", {"image": "x"})["cpu"] == 0.25
+    assert environment.build_cell_sandbox("modal", None, {"image": "x"})["cpu"] == 0.25
+
+
+@pytest.mark.parametrize(("backend", "url"), [("modal", None), ("remote", "http://sandbox"), ("bubblewrap", None)])
+def test_drop_privileges_is_refused_off_the_local_backend(backend, url):
+    with pytest.raises(ValueError, match="drop_privileges"):
+        environment.build_cell_sandbox(backend, url, {"drop_privileges": True})
 
 
 def test_a_zero_turn_truncated_episode_grades_zero_with_finite_metrics(env):

@@ -34,6 +34,7 @@ from halo.environments.sandbox.repl import format_sandbox_repl_output
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
 from medimg.credentials import CREDENTIAL_ENV_VARS
 from medimg.env import rewards, tools
+from medimg.env.confined_sandbox import ConfinedCellSandbox
 
 logger = logging.getLogger(__name__)
 
@@ -115,15 +116,27 @@ def build_modal_image() -> Any:
     return require_modal().Image.debian_slim(python_version="3.12").pip_install(*SANDBOX_PACKAGES)
 
 
-def resolve_sandbox_options(backend: str | None, options: dict | None) -> dict:
-    """``options`` for the resolved backend; on ``modal`` laid over :data:`MODAL_CELL_SANDBOX`, with the cell's image
+def build_cell_sandbox(backend: str | None, url: str | None, options: dict | None) -> SandboxExecutor:
+    """The cells' sandbox. ``drop_privileges: true`` in ``options`` selects :class:`ConfinedCellSandbox`, the local
+    backend with each session's cells as an unprivileged uid of their own, at :data:`CELL_MEMORY_MB` unless the run
+    sets ``memory_limit_mb``; on ``modal`` the options are laid over :data:`MODAL_CELL_SANDBOX`, with the cell's image
     unless the run names one."""
     options = dict(options or {})
-    if (backend or env_str("HALO_SANDBOX_BACKEND") or "local").lower() != "modal":
-        return options
-    if "image" not in options:
-        options["image"] = build_modal_image()
-    return {**MODAL_CELL_SANDBOX, **options}
+    resolved = (backend or env_str("HALO_SANDBOX_BACKEND") or "local").lower()
+    drop_privileges = options.pop("drop_privileges", False)
+    require_bool("sandbox_options", drop_privileges=drop_privileges)
+    if drop_privileges:
+        if resolved != "local" or url:
+            raise ValueError(
+                f"sandbox_options.drop_privileges confines the local backend's cells, but the backend is {resolved!r}"
+                f"{' with a url' if url else ''}: set sandbox_backend: local, or drop drop_privileges."
+            )
+        return ConfinedCellSandbox(**{"memory_limit_mb": CELL_MEMORY_MB, **options})
+    if resolved == "modal":
+        if "image" not in options:
+            options["image"] = build_modal_image()
+        options = {**MODAL_CELL_SANDBOX, **options}
+    return build_sandbox(backend=backend, url=url, **options)
 
 
 def panel_frame(anatomy: rewards.Anatomy) -> dict:
@@ -191,24 +204,24 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             self.sandbox = None
             self._owns_sandbox = False
         else:
-            self.sandbox = sandbox or build_sandbox(
-                backend=sandbox_backend, url=sandbox_url, **resolve_sandbox_options(sandbox_backend, sandbox_options)
-            )
+            self.sandbox = sandbox or build_cell_sandbox(sandbox_backend, sandbox_url, sandbox_options)
             self._owns_sandbox = sandbox is None
-        if tools and not self.sandbox.isolated:
+        # A confined cell cannot read another uid's environment or root's files, so credentials may stay.
+        if tools and not self.sandbox.isolated and not isinstance(self.sandbox, ConfinedCellSandbox):
             if not allow_unisolated_sandbox:
                 raise ValueError(
                     f"{type(self).__name__} runs model-written code, and the {type(self.sandbox).__name__} backend "
                     "does not confine it: it could read the trainer's files and the environment variables of its "
-                    "processes. Use sandbox_backend: modal (or bubblewrap without network), or set "
-                    "allow_unisolated_sandbox: true for a trusted test run."
+                    "processes. Use sandbox_backend: modal, bubblewrap without network, or local with "
+                    "sandbox_options.drop_privileges: true as root; or set allow_unisolated_sandbox: true for a trusted "
+                    "test run."
                 )
             present = sorted(name for name in CREDENTIAL_ENV_VARS if os.environ.get(name))
             if present:
                 raise ValueError(
                     f"{type(self).__name__}: allow_unisolated_sandbox is set but {', '.join(present)} is in this "
                     "process's environment, which unconfined model-written code could read. Use sandbox_backend: "
-                    "modal, or run without those credentials."
+                    "modal or sandbox_options.drop_privileges: true, or run without those credentials."
                 )
             logger.warning(
                 "%s: allow_unisolated_sandbox is set, so model-written code runs on %s without confinement and can "

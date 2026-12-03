@@ -1,10 +1,10 @@
 # Environmental GRPO arm B (outcome + evidence): the warm-started Qwen3.5-4B on brain_localiser, R = 0.98 O + 0.02 E.
 # Arms A, B and C share every line but the reward: A sets evidence_weight 0, C adds the White Circle protocol term.
 # 100 steps of 4 prompts x 8 generations on one trainer GPU and one vLLM GPU; data order follows `seed`.
-# Launch on Modal (H100:2), seed 1 or 2 (the run name carries both):
+# Launch on Modal (H100:2; sandbox_backend: modal, below), seed 1 or 2 (the run name carries both):
 #   modal run medimg/rl/modal_grpo.py --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-armB.yaml \
 #       --run-name armB-s1-qwen3.5-4b-brain-localiser --steps 100 --timeout-min 180 --overrides "--seed=1"
-# On Hugging Face Jobs (h200x2; tool cells stay in Modal Sandboxes):
+# On Hugging Face Jobs (h200x2; tool cells confined on the job's host):
 #   python3 -m medimg.rl.hf_jobs_grpo --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-armB.yaml \
 #       --run-name armB-s1-qwen3.5-4b-brain-localiser --steps 100 --timeout 4h --overrides="--seed=1"
 
@@ -23,9 +23,13 @@ environment_kwargs:
   gold_field: boxes
   outcome_weight: 0.98
   evidence_weight: 0.02
-  # gVisor sandbox, network blocked, no secrets, one cell at a time at 0.25 cores and 512 MiB (the environment's
-  # MODAL_CELL_SANDBOX); bubblewrap does not run under Modal or HF Jobs
-  sandbox_backend: modal
+  # Each cell a process as an unprivileged uid of its own (medimg.env.confined_sandbox): no groups, capabilities or
+  # sockets, an empty environment, 512 MiB of address space; the HF job closes the inputs (gold boxes), caches and
+  # checkout to every uid but root. Needs a root launcher that locks its host: HF Jobs (bubblewrap does not run there).
+  # On Modal, use sandbox_backend: modal without sandbox_options.
+  sandbox_backend: local
+  sandbox_options:
+    drop_privileges: true
 rewards:
   - source: environment
 

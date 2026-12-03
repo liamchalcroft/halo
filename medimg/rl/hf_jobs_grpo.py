@@ -1,9 +1,11 @@
 """Environmental GRPO of the brain localiser on Hugging Face Jobs: modal_grpo.py's one-host topology (medimg/rl/colocated.py)
-on an HF flavor through medimg.hf_jobs, with Modal kept for storage and tool cells.
+on an HF flavor through medimg.hf_jobs, with Modal kept for storage (and for tool cells on sandbox_backend: modal).
 
 The job pulls the vLLM image's paths into /opt/vllm-venv at start, so no image is built or pushed. The model, dataset
 and images come from the Modal volumes and the run directory is uploaded to halo-runs:/<run_name> when training ends;
-the trainer is stopped early enough before --timeout to leave time for that upload. --secrets forwards local
+the trainer is stopped early enough before --timeout to leave time for that upload. Once the inputs are fetched, the
+inputs, caches, checkout and world-writable directories are closed to every uid but root, so cells confined by
+sandbox_options.drop_privileges reach neither the gold boxes nor a credential. --secrets forwards local
 environment variables (WHITECIRCLE_API_KEY for arm C); wandb logs when WANDB_API_KEY or a netrc entry for api.wandb.ai
 is present.
     python3 -m medimg.rl.hf_jobs_grpo --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-armA.yaml \
@@ -54,6 +56,7 @@ def run_job() -> None:
         vllm_env = pool.submit(hf_jobs.install_vllm_env)
         _fetch_inputs(cfg, model)
         vllm_env.result()
+    hf_jobs.lock_host_for_cells()
     out = pathlib.Path("/runs", spec["run_name"])
     # The trainer inherits this process's environment; the vLLM server's is built clean (vllm_server.server_env).
     os.environ.update(hf_jobs.modal_secret_env(spec["modal_secret_env"]))

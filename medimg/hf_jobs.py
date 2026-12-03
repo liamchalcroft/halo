@@ -1,4 +1,4 @@
-"""Medimg stages as Hugging Face Jobs, with Modal kept for storage and tool cells. A job runs Halo's training image
+"""Medimg stages as Hugging Face Jobs, with Modal kept for storage. A job runs Halo's training image
 straight from ECR Public; the checkout travels as a tarball on Volume halo-runs (/hf-jobs/<name>/src.tar.gz); inputs
 come from Volumes halo-runs and halo-brain-data through the Modal CLI at the paths Modal mounts them on (/runs, /data),
 with the local Modal token passed as HF secrets; outputs go back to halo-runs. Each stage's module runs itself with
@@ -52,6 +52,21 @@ PULL_ALLOWANCE_S = 10 * 60
 UPLOAD_ALLOWANCE_S = 15 * 60
 # Modal rate-limits volume listings per workspace; a directory of thousands of slices lists in many calls.
 VOLUME_ATTEMPTS = 6
+# What a confined tool cell (another uid) must neither read nor write: the inputs (gold boxes included), the caches, the
+# checkout, root's home, and the image's world-writable directories. Root's processes are unaffected.
+CELL_DENIED_DIRS = (
+    "/runs",
+    "/data",
+    "/cache",
+    "/workspace",
+    "/root",
+    "/tmp",
+    "/var/tmp",
+    "/dev/shm",
+    "/dev/mqueue",
+    "/run/lock",
+    "/run/screen",
+)
 JOB_ENV = {
     "HF_HOME": "/cache/hf",
     "HF_DATASETS_CACHE": "/cache/hf/datasets",
@@ -161,6 +176,15 @@ def start_job(stop_pattern: str | None) -> dict:
     watchdog.daemon = True
     watchdog.start()
     return spec
+
+
+def lock_host_for_cells(paths: tuple[str, ...] = CELL_DENIED_DIRS) -> None:
+    """Make each directory of ``paths`` root's alone (0700), creating it if missing so what the job writes there later
+    is covered too, for tool cells confined to another uid (``sandbox_options.drop_privileges``)."""
+    for path in paths:
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, 0o700)
+    logger.info("closed %s to every uid but root", ", ".join(paths))
 
 
 def modal_secret_env(secrets: dict[str, list[str]]) -> dict[str, str]:

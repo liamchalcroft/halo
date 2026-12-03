@@ -1,7 +1,7 @@
 # Environmental GRPO re-gate: the warm-started Qwen3.5-4B (LoRA r32 SFT on localiser trajectories, merged) on
 # brain_localiser, 20 steps of arm B (outcome + evidence) at full weight on one trainer GPU and one vLLM GPU.
 # Changes from the 2B gate: warm start, max_turns 8, no std normalisation of advantages, LR 1e-6.
-# Launch on Modal (H100:2; the launcher serves the model with the flags below):
+# Launch on Modal (H100:2; sandbox_backend: modal, below; the launcher serves the model with the flags below):
 #   modal run medimg/rl/modal_grpo.py --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-regate.yaml \
 #       --run-name regate-qwen3.5-4b-brain-localiser-20st --steps 20 --timeout-min 70
 # Serve with the same chat template and no reasoning_effort (the SFT rows carried none):
@@ -22,9 +22,13 @@ environment_kwargs:
   gold_field: boxes
   outcome_weight: 0.98
   evidence_weight: 0.02
-  # gVisor sandbox, network blocked, no secrets, one cell at a time at 0.25 cores and 512 MiB (the environment's
-  # MODAL_CELL_SANDBOX); bubblewrap does not run under Modal or HF Jobs
-  sandbox_backend: modal
+  # Each cell a process as an unprivileged uid of its own (medimg.env.confined_sandbox): no groups, capabilities or
+  # sockets, an empty environment, 512 MiB of address space; the HF job closes the inputs (gold boxes), caches and
+  # checkout to every uid but root. Needs a root launcher that locks its host: HF Jobs (bubblewrap does not run there).
+  # On Modal, use sandbox_backend: modal without sandbox_options.
+  sandbox_backend: local
+  sandbox_options:
+    drop_privileges: true
 rewards:
   - source: environment
 
