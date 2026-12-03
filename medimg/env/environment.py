@@ -424,6 +424,8 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         )
         trajectory.info[EPISTEMIC_HINTS_KEY] = hints
         trajectory.info["epistemic_metrics"] = epistemic.hint_shares(hints["evidence"])
+        # A focal_anomalies call is seen through the candidates it returned; one that found none goes uncounted.
+        anomaly_turns = {turn for turn, tool, *_ in trajectory.info["returned_regions"] if tool == "focal_anomalies"}
         trajectory.info["localiser_metrics"] = {
             **score.metrics,
             **{
@@ -435,6 +437,8 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             "turn_credit_mean": float(np.mean(credit)) if credit else 0.0,
             "turn_credit_max": float(np.max(credit)) if credit else 0.0,
             "redundant_turn_fraction": float(np.mean(np.asarray(credit) < 1)) if credit else 0.0,
+            "focal_anomalies_used": float(bool(anomaly_turns)),
+            "focal_anomalies_turn_frac": len(anomaly_turns) / max(len(assistant), 1),
         }
         layout = "multipanel" if anatomy.multipanel else "asymmetric" if anatomy.asymmetric else "symmetric"
         trajectory.info.setdefault(EPISODE_SLICES_KEY, {})["layout"] = layout

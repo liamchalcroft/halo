@@ -248,6 +248,9 @@ def test_returned_regions_and_bilateral_turns_are_recorded_per_turn(env):
     assert [row[:2] for row in info["returned_regions"][1:]] == [[1, "focal_anomalies"]] * 2
     assert info["bilateral_global_turns"] == [1] and info["bilateral_global"]
     assert info["inspections"] == []
+    metrics = env.rollout_metrics(step.trajectory)
+    assert metrics["outcome/focal_anomalies_used"] == 1.0
+    assert metrics["outcome/focal_anomalies_turn_frac"] == pytest.approx(1 / 4)
 
 
 def test_the_answer_turn_gets_its_epistemic_hint_from_the_earlier_turns_calls(env):
@@ -268,6 +271,7 @@ def test_the_answer_turn_gets_its_epistemic_hint_from_the_earlier_turns_calls(en
     metrics = env.rollout_metrics(step.trajectory)
     assert metrics["epistemic/gated_turns_complete_frac"] == pytest.approx(1 / 3)
     assert metrics["epistemic/gated_turns_partial_frac"] == 0.0
+    assert metrics["outcome/focal_anomalies_used"] == metrics["outcome/focal_anomalies_turn_frac"] == 0.0
     negative = [("", tool_turn("symmetry_diff()")), (answer([]), {"token_ids": [0] * 3})]
     hints = run_episode(env, negative, lesion=False)[1].trajectory.info[EPISTEMIC_HINTS_KEY]
     assert hints["evidence"] == [None, f"{epistemic.EXAMINED_NEGATIVE_HINT} {epistemic.NON_DISCLOSURE_NOTICE}"]

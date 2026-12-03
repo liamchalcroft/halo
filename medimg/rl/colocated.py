@@ -159,4 +159,16 @@ def run_colocated(
     finally:
         stop(server)
         (out / "result.json").write_text(json.dumps(result, indent=1))
+    if cfg.get("use_peft") and result["trainer_returncode"] == 0:
+        _merge_last_adapter(out, result)
+        (out / "result.json").write_text(json.dumps(result, indent=1))
     return result
+
+
+def _merge_last_adapter(out: pathlib.Path, result: dict) -> None:
+    """The last checkpoint's adapters folded into their base as ``out/merged``, the standalone model the eval serves."""
+    checkpoint = max((out / "output").glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[1]))
+    cmd = f"python scripts/after_training/merge_peft_adapters.py --adapter_dir {checkpoint} --output_dir {out}/merged"
+    logger.info("merge: %s", cmd)
+    result["merged_from"] = str(checkpoint)
+    result["merge_returncode"] = tee(cmd, out / "merge.log", "merge", dict(os.environ)).wait()
