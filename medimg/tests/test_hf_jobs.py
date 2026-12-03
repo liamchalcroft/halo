@@ -56,41 +56,52 @@ def parse(module, argv, monkeypatch):
     module.main()
 
 
-def test_a_dry_run_ships_nothing_and_names_secrets_without_their_values(launched, monkeypatch):
+EVAL_RUNS = ["--run", "base", "Qwen/Qwen3.5-4B", "tools", "--run", "sft", "/runs/sft/r/merged", "no_tools"]
+EVAL_SET = ["--eval-set", "/runs/eval-sets/dev"]
+
+
+def test_an_eval_dry_run_ships_nothing_and_passes_the_job_no_hf_token(launched, monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "hf-token-value")
-    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: path.startswith("/runs/sft/"))
-    parse(hf_eval, ["--model", "/runs/sft/r/merged", "--run-id", "e1", "--split", "nova", "--dry-run"], monkeypatch)
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/"))
+    parse(hf_eval, [*EVAL_RUNS, *EVAL_SET, "--dry-run"], monkeypatch)
     cmd, kwargs = hf_command(launched)
     assert cmd[cmd.index("jobs") + 2] == "--dry-run"
     assert not [c for c, _ in launched if c[:3] == ["modal", "volume", "put"]]
-    assert secrets_of(cmd) == ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "HF_TOKEN"]
+    assert secrets_of(cmd) == ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"]
     flat = " ".join(cmd)
     assert all(value not in flat for value in (*MODAL_TOKEN.values(), "hf-token-value"))
-    assert {k: kwargs["env"][k] for k in MODAL_TOKEN} == MODAL_TOKEN
     assert cmd[-1].endswith("exec python -m medimg.eval.hf_eval --in-job")
-    assert cmd[cmd.index("--flavor") + 1] == "l4x1"
+    assert cmd[cmd.index("--flavor") + 1] == "h200"
+    spec = job_spec(cmd)
+    assert [run["mode"] for run in spec["runs"]] == ["tools", "no_tools"] and spec["final"] is False
+    assert spec["args"] == [f"--concurrency={eval_run.CONCURRENCY}", "--sandbox=local"]
 
 
-def test_the_eval_spec_round_trips_into_the_run_the_job_plays(launched, monkeypatch):
-    parse(hf_eval, ["--model", "Qwen/Qwen3.5-4B", "--run-id", "e2", "--seeds", "0,1,2", "--dry-run"], monkeypatch)
-    run = eval_run.EvalRun.from_spec(job_spec(hf_command(launched)[0]))
-    assert run.splits == ("brain_val", "nova") and run.seeds == (0, 1, 2)
-    assert run.sampler == {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
-    assert (run.sandbox_cells, run.sandbox_cpu) == (eval_run.SANDBOX_CELLS, eval_run.SANDBOX_CPU)
-    assert run.out == eval_run.OUT / "e2"
+def test_each_eval_runs_the_frozen_eval_as_its_own_command():
+    spec = {"eval_set": "/runs/eval-sets/dev", "args": ["--sandbox=local"]}
+    argv = hf_eval._eval_argv(spec, {"run_id": "d", "model": "Qwen/Qwen3.5-4B", "mode": "no_tools"})
+    assert argv[1:3] == ["-m", "medimg.eval.eval_run"] and "--no-tools" in argv and argv[-1] == "--sandbox=local"
 
 
-@pytest.mark.parametrize("seeds", ["", "0,0", "0,x"])
-def test_eval_seed_lists_must_be_distinct_integers(seeds):
-    with pytest.raises((SystemExit, ValueError)):
-        eval_run.build_run(
-            model="m", run_id="r", split="nova", seeds=seeds, temperature=0.6, top_p=0.95, top_k=20, limit=0
-        )
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--run", "a", "m", "tools", "--run", "a", "m", "no_tools"], "own run id"),
+        (["--run", "a", "m", "agentic"], "unknown mode"),
+        (["--run", "a", "m", "tools", "--limit", "10"], "--exploratory"),
+        (["--run", "a", "m", "tools", "--seeds", "0"], "--exploratory"),
+    ],
+)
+def test_an_eval_launch_off_the_contract_is_refused(launched, monkeypatch, argv, message):
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: False)
+    with pytest.raises(SystemExit, match=message):
+        parse(hf_eval, [*argv, *EVAL_SET, "--dry-run"], monkeypatch)
 
 
-def test_an_unknown_eval_split_is_refused():
-    with pytest.raises(SystemExit, match="--split"):
-        eval_run.build_run(model="m", run_id="r", split="nova,train", seeds="0", temperature=0, top_p=1, top_k=0)
+def test_a_final_eval_is_refused_for_a_model_whose_seal_is_on_the_volume(launched, monkeypatch):
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/") or "sealed" in path)
+    with pytest.raises(SystemExit, match="final test run"):
+        parse(hf_eval, ["--run", "t", "Qwen/Qwen3.5-4B", "tools", *EVAL_SET, "--final", "--dry-run"], monkeypatch)
 
 
 def test_sft_runs_on_hopper_with_tilelang_and_one_gpu_per_rank(launched, monkeypatch):

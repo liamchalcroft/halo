@@ -1,173 +1,278 @@
-"""One localiser eval run on a host that holds both stacks, the checkout at /workspace, the model and the splits' images
-under /data, as the Modal (run_eval.py) and HF Jobs (hf_eval.py) launchers provide it: the model served by vLLM on one
-GPU, one process per sampling seed (medimg.eval.seed_pass), and per split the predictions and metrics under
-/runs/eval/<run-id>/. Standard library only at module level: the launching host imports it without a Halo environment."""
+"""The brain localiser's eval under its frozen contract (medimg/eval/contract.toml), credential-free, on one GPU: the
+model served by vLLM, one process per sampling seed (medimg.eval.seed_pass) whose tool cells run on this host's
+``local`` or ``bubblewrap`` sandbox, scored by medimg.eval.nova_scorer with patient-clustered intervals.
 
+Reproduce, in the Halo hopper image on one GPU host with the checkout at /workspace and no credential set:
+
+    python -m medimg.eval.eval_run --model <hub id or dir> --eval-set <hub dataset id or dir> --run-id <id> \
+        [--no-tools] [--sandbox bubblewrap] [--out-root <dir>]
+
+It restarts itself without any credential in its environment and deletes the credential caches before reading an
+input, refuses to start while a credential is still in reach of the cells, and refuses a run that differs from the
+contract unless --exploratory (outputs then labelled so). A brain_v3b test set needs --final, once per model. Under
+<out-root>/<run-id>/: <set>.predictions.jsonl, <set>.metrics.json (the contract inside), config.json, vllm.log and
+credentials.json; the process exits 1 when the run is invalid (any generation, request or episode error, or any
+request timeout). medimg/eval/hf_eval.py runs it on Hugging Face Jobs. Standard library only at module level.
+"""
+
+import argparse
 import json
 import logging
 import multiprocessing
+import os
 import pathlib
+import re
+import sys
 import time
-from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
 from typing import Any
 
-from medimg import vllm_server
+from medimg import credentials, vllm_server
+from medimg.eval import contract, eval_set
 
 logger = logging.getLogger(__name__)
 
-TRAINING_CONFIG = "examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-regate.yaml"
-# The RL rollout server's context (medimg/rl/colocated.py), so an episode overflows here exactly where it would there.
-MAX_MODEL_LEN = 16384
 SERVED_NAME = "student"
-OUT = pathlib.Path("/runs/eval")
-DATA_ROOT = "/data"
-MANIFESTS = {"brain_val": f"{DATA_ROOT}/brain_v3b/manifest.jsonl", "nova": f"{DATA_ROOT}/nova/manifest.jsonl"}
-# Cell slots of a seed's sandbox and the cores they share: a cell waits on the sandbox round trip far longer than it
-# computes (~0.3 s at 0.25 cores), so a few slots on half a core keep a seed's episodes off the queue.
-SANDBOX_CELLS = 8
-SANDBOX_CPU = 0.5
+OUT_ROOT = "/runs/eval"
+SEALS = "sealed"
+SANDBOXES = ("local", "bubblewrap")
+# Concurrent episodes per seed: on one H200 three seeds of 24 end no request on a timeout.
+CONCURRENCY = 24
 
 
-@dataclass(frozen=True)
-class EvalRun:
-    """Everything one run needs, JSON-serialisable for an HF job's spec. ``limit`` caps every split (0: all) on a
-    seeded shuffle by ``sample_seed``."""
+def resolve_model(reference: str) -> tuple[pathlib.Path, dict[str, str]]:
+    """A local model directory, or a public Hub model downloaded without a token (``repo@revision`` pins one), and
+    what identifies it."""
+    path = pathlib.Path(reference)
+    if path.is_dir():
+        return path, {"model": reference}
+    from huggingface_hub import snapshot_download  # noqa: PLC0415  in the training image only
 
-    model: str
-    run_id: str
-    splits: tuple[str, ...]
-    limit: int
-    seeds: tuple[int, ...]
-    sampler: dict[str, float]
-    max_turns: int
-    concurrency: int
-    training_config: str
-    max_model_len: int
-    sample_seed: int
-    sandbox_cells: int
-    sandbox_cpu: float
-
-    @property
-    def out(self) -> pathlib.Path:
-        return OUT / self.run_id
-
-    def to_spec(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_spec(cls, spec: dict[str, Any]) -> "EvalRun":
-        return cls(**{**spec, "splits": tuple(spec["splits"]), "seeds": tuple(spec["seeds"])})
+    repo, _, revision = reference.partition("@")
+    local = pathlib.Path(snapshot_download(repo, revision=revision or None, token=False))
+    return local, {"model": repo, "revision": local.name}
 
 
-def build_run(
+def seal_path(out_root: pathlib.Path, model: str) -> pathlib.Path:
+    return out_root / SEALS / (re.sub(r"[^A-Za-z0-9._-]+", "--", model.strip("/")) + ".json")
+
+
+def seal(out_root: pathlib.Path, model: str, run_id: str) -> pathlib.Path:
+    """Claim the one final (test) run ``model`` gets; raises ``SystemExit`` when it was claimed before."""
+    path = seal_path(out_root, model)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x") as f:
+            json.dump({"model": model, "run_id": run_id, "sealed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ")}, f)
+    except FileExistsError as exists:
+        raise SystemExit(
+            f"{model} already had its final test run ({path.read_text()}); the test split is spent"
+        ) from exists
+    return path
+
+
+def _require_serving(terms: dict[str, Any], server_cmd: str) -> None:
+    serving = terms["serving"]
+    for flag in (
+        f"--chat-template /workspace/{serving['chat_template']}",
+        f"--reasoning-parser {serving['reasoning_parser']}",
+        f"--tool-call-parser {serving['tool_call_parser']}",
+        f"--max-model-len {terms['budgets']['max_model_len']}",
+    ):
+        if flag not in server_cmd:
+            raise RuntimeError(f"the server command lacks the contract's {flag!r}: {server_cmd}")
+    if serving["engine_image"] != vllm_server.VLLM_IMAGE:
+        raise RuntimeError(f"vLLM comes from {vllm_server.VLLM_IMAGE}, the contract's from {serving['engine_image']}")
+
+
+def _server_env() -> dict[str, str]:
+    """vLLM's clean environment, homed where this process's user may write, offline on a model already on disk."""
+    env = {**vllm_server.server_env(), "HOME": os.environ["HOME"], "HF_HUB_OFFLINE": "1"}
+    env["HF_HOME"] = os.environ.get("HF_HOME", env["HF_HOME"])
+    return credentials.without_credentials(env)
+
+
+def evaluate(
     *,
-    model: str,
-    run_id: str,
-    split: str,
-    seeds: str,
-    temperature: float,
-    top_p: float,
-    top_k: int,
-    **settings: Any,
-) -> EvalRun:
-    """An :class:`EvalRun` from a launcher's options: ``split`` and ``seeds`` as comma lists. Raises ``SystemExit`` on
-    an unknown split or a seed list that is empty or repeats."""
-    splits = tuple(s.strip() for s in split.split(",") if s.strip())
-    unknown = sorted(set(splits) - set(MANIFESTS))
-    if unknown or not splits:
-        raise SystemExit(f"--split takes a comma list of {sorted(MANIFESTS)}, got {split!r}")
-    seed_list = tuple(int(s) for s in seeds.split(",") if s.strip())
-    if not seed_list or len(set(seed_list)) != len(seed_list):
-        raise SystemExit(f"--seeds takes a comma list of distinct integers, got {seeds!r}")
-    sampler = {"temperature": temperature, "top_p": top_p, "top_k": top_k}
-    return EvalRun(model=model, run_id=run_id, splits=splits, seeds=seed_list, sampler=sampler, **settings)
-
-
-def split_rows(run: EvalRun) -> dict[str, list[dict[str, Any]]]:
-    """Each split's rows (medimg.eval.records), with image ids relative to :data:`DATA_ROOT`."""
-    from medimg.eval import records  # noqa: PLC0415  in the training image only
-
-    rows = {}
-    for split in run.splits:
-        with open(MANIFESTS[split]) as f:
-            manifest = [json.loads(line) for line in f if line.strip()]
-        build_rows = records.brain_val_rows if split == "brain_val" else records.nova_rows
-        rows[split] = build_rows(manifest, run.limit, run.sample_seed)
-    return rows
-
-
-def evaluate(run: EvalRun, rows: dict[str, list[dict[str, Any]]], commit: Callable[[], None]) -> dict[str, Any]:
-    """Serve the model and play every split's ``rows`` once per seed, each seed in a spawned process of its own.
-    Writes <split>.predictions.jsonl, <split>.metrics.json, <splits>.config.json and <splits>.vllm.log under
-    ``run.out``, calling ``commit`` after each split. Returns the summary."""
+    model_dir: pathlib.Path,
+    rows: list[dict[str, Any]],
+    set_name: str,
+    out: pathlib.Path,
+    terms: dict[str, Any],
+    mode: str,
+    sandbox: str,
+    seeds: list[int],
+    sampler: dict[str, float],
+    max_turns: int,
+    concurrency: int,
+    header: dict[str, Any],
+) -> dict[str, Any]:
+    """Serve the model and play ``rows`` once per seed, each seed in a spawned process. Writes the predictions,
+    metrics, config and server log under ``out``; returns the metrics."""
     from medimg.eval import records, seed_pass  # noqa: PLC0415  in the training image only
 
-    for name in ("httpx", "transformers"):
-        logging.getLogger(name).setLevel(logging.WARNING)
-    run.out.mkdir(parents=True, exist_ok=True)
-    stem = "+".join(run.splits)
-    server_cmd = vllm_server.serve_command(run.model, SERVED_NAME, run.max_model_len)
+    budgets, scoring = terms["budgets"], terms["scoring"]
+    server_cmd = vllm_server.serve_command(str(model_dir), SERVED_NAME, budgets["max_model_len"])
+    _require_serving(terms, server_cmd)
     logger.info("server: %s", server_cmd)
-    server = vllm_server.tee(server_cmd, run.out / f"{stem}.vllm.log", "vllm", vllm_server.server_env(), cwd="/tmp")
-    summary: dict[str, Any] = {"run_id": run.run_id, "model": run.model, "splits": {}}
-    # Spawned, not forked: the parent's Modal client and threads must not be copied into a pass.
-    processes = multiprocessing.get_context("spawn")
+    server = vllm_server.tee(server_cmd, out / "vllm.log", "vllm", _server_env(), cwd="/tmp")
     try:
         vllm_server.wait_health(vllm_server.URL, server, 1200)
-        for split in run.splits:
-            jobs = [
-                seed_pass.SeedPass(
-                    model=run.model,
-                    training_config=f"/workspace/{run.training_config}",
-                    max_turns=run.max_turns,
-                    sampler=run.sampler,
-                    max_model_len=run.max_model_len,
-                    server_url=vllm_server.URL,
-                    served_name=SERVED_NAME,
-                    concurrency=run.concurrency,
-                    seed=seed,
-                    rows=rows[split],
-                    data_root=DATA_ROOT,
-                    sandbox_cells=run.sandbox_cells,
-                    sandbox_cpu=run.sandbox_cpu,
-                )
-                for seed in run.seeds
-            ]
-            started = time.monotonic()
-            logger.info("%s: %d images, seeds %s, one process each", split, len(rows[split]), run.seeds)
-            with ProcessPoolExecutor(len(jobs), mp_context=processes) as pool:
-                passes = [
-                    (job.seed, *result) for job, result in zip(jobs, pool.map(seed_pass.play_seed, jobs), strict=True)
-                ]
-            contract, split_records = records.merge_seed_passes(passes)
-            (run.out / f"{stem}.config.json").write_text(
-                json.dumps(
-                    {
-                        "model": run.model,
-                        "splits": list(run.splits),
-                        "limit": run.limit,
-                        "seeds": list(run.seeds),
-                        "sample_seed": run.sample_seed,
-                        "concurrency_per_seed": run.concurrency,
-                        "training_config": run.training_config,
-                        "sandbox": {"cells_per_seed": run.sandbox_cells, "cpu_per_seed": run.sandbox_cpu},
-                        "server_cmd": server_cmd,
-                        **contract,
-                    },
-                    indent=1,
-                )
+        jobs = [
+            seed_pass.SeedPass(
+                model=str(model_dir),
+                protocol=str(contract.REPO / terms["serving"]["protocol"]),
+                terms=terms,
+                mode=mode,
+                sandbox_backend=sandbox,
+                max_turns=max_turns,
+                sampler=sampler,
+                server_url=vllm_server.URL,
+                served_name=SERVED_NAME,
+                concurrency=concurrency,
+                seed=seed,
+                rows=rows,
             )
-            with (run.out / f"{split}.predictions.jsonl").open("w") as f:
-                f.writelines(json.dumps(record, default=float) + "\n" for record in split_records)
-            metrics = records.split_metrics(split_records, contract["sampling"])
-            metrics["wall_s"] = round(time.monotonic() - started)
-            (run.out / f"{split}.metrics.json").write_text(json.dumps(metrics, indent=1) + "\n")
-            commit()
-            summary["splits"][split] = {k: v for k, v in metrics.items() if k != "definitions"}
-            logger.info("%s: %s", split, json.dumps(summary["splits"][split]))
+            for seed in seeds
+        ]
+        started = time.monotonic()
+        logger.info("%s: %d images, seeds %s, %d episodes each at once", set_name, len(rows), seeds, concurrency)
+        # Spawned, not forked: a pass must not inherit this process's threads.
+        with ProcessPoolExecutor(len(jobs), mp_context=multiprocessing.get_context("spawn")) as pool:
+            passes = list(pool.map(seed_pass.play_seed, jobs))
+        wall = time.monotonic() - started
     finally:
         vllm_server.stop(server)
-        commit()
-    return summary
+    run_contract, run_records = records.merge_seed_passes(
+        [
+            (job.seed, pass_contract, pass_records)
+            for job, (pass_contract, pass_records, _) in zip(jobs, passes, strict=True)
+        ]
+    )
+    timeouts = sum(timed_out for _, _, timed_out in passes)
+    (out / "config.json").write_text(json.dumps({**header, "server_cmd": server_cmd, **run_contract}, indent=1))
+    with (out / f"{set_name}.predictions.jsonl").open("w") as f:
+        f.writelines(json.dumps(record, default=float) + "\n" for record in run_records)
+    metrics = records.split_metrics(
+        run_records,
+        run_contract["sampling"],
+        scoring["bootstrap_resamples"],
+        scoring["confidence_level"],
+        scoring["bootstrap_seed"],
+    )
+    tokens = sum(record["completion_tokens"] for record in run_records)
+    metrics = {
+        **header,
+        "validity": records.validity(run_records, timeouts, terms["validity"]),
+        "throughput": {
+            "wall_s": round(wall),
+            "concurrent_episodes": concurrency * len(seeds),
+            "episodes_per_min": round(len(run_records) / wall * 60, 1),
+            "completion_tokens_per_s": round(tokens / wall),
+        },
+        **metrics,
+    }
+    (out / f"{set_name}.metrics.json").write_text(json.dumps(metrics, indent=1) + "\n")
+    return metrics
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="[eval] %(asctime)s %(message)s", force=True)
+    credentials.reexec_without_credentials(__spec__.name)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--model", required=True, help="a public Hub model id (repo[@revision]) or a local directory")
+    parser.add_argument("--eval-set", required=True, help="a public Hub dataset id (repo[@revision]) or a directory")
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--out-root", type=pathlib.Path, default=pathlib.Path(OUT_ROOT))
+    parser.add_argument("--no-tools", action="store_true", help="one turn, no tool schema: the direct-grounding arm")
+    parser.add_argument("--sandbox", choices=SANDBOXES, default="local", help="where tool cells run")
+    parser.add_argument("--concurrency", type=int, default=CONCURRENCY, help="concurrent episodes per seed")
+    parser.add_argument("--final", action="store_true", help="the model's one run on the sealed brain_v3b test set")
+    parser.add_argument("--exploratory", action="store_true", help="allow settings off the contract; label outputs")
+    terms = contract.load()
+    sampling = terms["sampling"]
+    parser.add_argument("--seeds", default=",".join(map(str, sampling["seeds"])), help="exploratory only")
+    parser.add_argument("--temperature", type=float, default=sampling["temperature"], help="exploratory only")
+    parser.add_argument("--top-p", type=float, default=sampling["top_p"], help="exploratory only")
+    parser.add_argument("--top-k", type=int, default=sampling["top_k"], help="exploratory only")
+    parser.add_argument("--max-turns", type=int, help="exploratory only (default: the mode's)")
+    parser.add_argument("--limit", type=int, default=0, help="exploratory only: a seeded subset of the eval set")
+    args = parser.parse_args()
+
+    mode = "no_tools" if args.no_tools else "tools"
+    seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
+    if not seeds or len(set(seeds)) != len(seeds):
+        parser.error(f"--seeds takes distinct integers, got {args.seeds!r}")
+    max_turns = args.max_turns or terms["modes"][mode]["max_turns"]
+    settings = {
+        "mode": mode,
+        "seeds": seeds,
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "top_k": args.top_k,
+        "max_turns": max_turns,
+        "limit": args.limit,
+    }
+    found = contract.deviations(terms, settings)
+
+    set_dir = eval_set.resolve(args.eval_set)
+    set_meta, rows = eval_set.load(set_dir)
+    kind, set_deviations = eval_set.split_kind(terms, rows)
+    found += set_deviations
+    if kind == "test" and not args.final:
+        raise SystemExit("this eval set is brain_v3b's sealed test split: it runs only with --final, once per model")
+    if args.final and kind != "test":
+        raise SystemExit(f"--final is for the sealed brain_v3b test split; this eval set is {kind}")
+    if args.final and args.exploratory:
+        raise SystemExit("a --final run is under the contract; it cannot be exploratory")
+    contract.require_frozen(terms, found, args.exploratory)
+    rows = eval_set.subset(rows, args.limit)
+
+    out = args.out_root / args.run_id
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit(f"{out} exists and is not empty: pick another --run-id")
+    model_dir, model_id = resolve_model(args.model)
+    if not pathlib.Path(vllm_server.VENV, "bin", "python").exists():
+        from medimg import hf_jobs  # noqa: PLC0415  only where the vLLM environment is not laid out yet
+
+        hf_jobs.install_vllm_env()
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    evidence = credentials.require_credential_free()
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "credentials.json").write_text(json.dumps(evidence, indent=1) + "\n")
+    logger.info("credential-free: %s", json.dumps({k: v for k, v in evidence.items() if k != "environment_names"}))
+    if args.final:
+        logger.info("sealed: %s", seal(args.out_root, args.model, args.run_id))
+
+    header = {
+        "run_id": args.run_id,
+        **model_id,
+        "mode": mode,
+        "sandbox": "none" if mode == "no_tools" else args.sandbox,
+        "eval_set": {**set_meta, "reference": args.eval_set, "split": kind},
+        "contract": contract.record(terms, found, args.exploratory),
+        "commit": os.environ.get("HALO_EVAL_COMMIT", "unknown"),
+    }
+    metrics = evaluate(
+        model_dir=model_dir,
+        rows=rows,
+        set_name=set_meta["name"],
+        out=out,
+        terms=terms,
+        mode=mode,
+        sandbox=args.sandbox,
+        seeds=seeds,
+        sampler={"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k},
+        max_turns=max_turns,
+        concurrency=args.concurrency,
+        header=header,
+    )
+    summary = {k: metrics[k] for k in ("validity", "throughput", "metrics", "episodes")}
+    logger.info("%s", json.dumps(summary, indent=1))
+    if not metrics["validity"]["valid"]:
+        logger.error("INVALID run: %s", metrics["validity"])
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

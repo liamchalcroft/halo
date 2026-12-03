@@ -1,8 +1,8 @@
-"""The localiser eval's splits, its per-episode prediction records and their aggregation: the NOVA metrics with
-case-clustered intervals, and the episode statistics (answer and parse rates, turns, failed cells, empty answers)."""
+"""The localiser eval's per-episode prediction records and their aggregation: the NOVA metrics with case-clustered
+intervals, the episode statistics (answer and parse rates, turns, failed cells, empty answers) and the run's validity
+(no episode ended on a generation, request or episode error)."""
 
 import json
-import random
 from collections.abc import Sequence
 from typing import Any
 
@@ -11,49 +11,8 @@ import numpy as np
 from medimg.env.rewards import parse_answer
 from medimg.eval import nova_scorer
 
-# brain_v3b's held-out patient split the eval reads; train is never evaluated.
-BRAIN_VAL_SPLIT = "dev"
-# The training rows name the slice's sequence; NOVA's sequence is only in its caption, which the eval never shows.
-NOVA_PROMPT = "A brain MRI slice. Find every focal lesion and give its bounding box."
 # Off, and sent so the engine never fills them from the checkpoint's generation_config.json.
 PENALTIES_OFF = {"presence_penalty": 0.0, "frequency_penalty": 0.0}
-
-
-def brain_prompt(sequence: str) -> str:
-    """The prompt of the localiser's training rows."""
-    return f"A {sequence} brain MRI slice. Find every focal lesion and give its bounding box."
-
-
-def _limited(rows: list[dict[str, Any]], limit: int, seed: int) -> list[dict[str, Any]]:
-    """The first ``limit`` rows (0: all) of a seeded shuffle of ``rows`` in image order."""
-    rows = sorted(rows, key=lambda row: row["image"])
-    if limit and limit < len(rows):
-        rows = random.Random(seed).sample(rows, limit)
-    return rows
-
-
-def brain_val_rows(manifest: Sequence[dict[str, Any]], limit: int, seed: int) -> list[dict[str, Any]]:
-    """Eval rows of brain_v3b's ``BRAIN_VAL_SPLIT``, clustered by patient."""
-    rows = [
-        {
-            "image": f"brain_v3b/slices/{row['image']}",
-            "case": row["patient_id"],
-            "prompt": brain_prompt(row["sequence"]),
-            "gold": row["boxes"],
-        }
-        for row in manifest
-        if row["split"] == BRAIN_VAL_SPLIT
-    ]
-    return _limited(rows, limit, seed)
-
-
-def nova_rows(manifest: Sequence[dict[str, Any]], limit: int, seed: int) -> list[dict[str, Any]]:
-    """Eval rows of NOVA, clustered by case (one patient each)."""
-    rows = [
-        {"image": f"nova/{row['image']}", "case": row["case_id"], "prompt": NOVA_PROMPT, "gold": row["boxes"]}
-        for row in manifest
-    ]
-    return _limited(rows, limit, seed)
 
 
 def seed_overlay(seed: int) -> str:
@@ -124,6 +83,8 @@ def episode_record(row: dict[str, Any], seed: int, sample: dict[str, Any]) -> di
         "reward": sample.get("reward"),
         "error": sample.get("error"),
         "generation_error": sample.get("generation_error"),
+        # The turn a lost generation or request ended the episode on (a timeout past every retry among them).
+        "request_error": info.get("error"),
         "final_response": final_response,
         "messages": [_without_image_bytes(m, row["image"]) for m in trajectory.get("messages", ())],
     }
@@ -159,8 +120,19 @@ def episode_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "mean_boxes_per_answer": _rate(sum(len(r["predictions"]) for r in records), sum(r["parsed"] for r in records)),
         "empty_answer_rate": empty,
         "episode_errors": sum(r["error"] is not None for r in records),
-        "generation_errors": sum(r["generation_error"] is not None for r in records),
+        "generation_errors": sum(r["generation_error"] is not None or r["request_error"] is not None for r in records),
     }
+
+
+def validity(records: Sequence[dict[str, Any]], request_timeouts: int, limits: dict[str, int]) -> dict[str, Any]:
+    """Whether the run is valid under the contract's ``[validity]`` limits, and the counts they bound."""
+    summary = episode_summary(records)
+    counts = {
+        "generation_errors": summary["generation_errors"],
+        "episode_errors": summary["episode_errors"],
+        "request_timeouts": request_timeouts,
+    }
+    return {"valid": all(counts[name] <= limits[f"max_{name}"] for name in counts), **counts}
 
 
 def split_metrics(

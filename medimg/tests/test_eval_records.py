@@ -69,6 +69,28 @@ def test_episode_summary_rates():
     assert summary["mean_boxes_per_answer"] == pytest.approx(1 / 3)
 
 
+def test_an_episode_a_lost_request_ended_is_a_generation_error_and_the_run_is_invalid():
+    lost = sample(None)
+    lost["trajectory"]["info"]["error"] = "APITimeoutError: Request timed out."
+    recs = [records.episode_record(row("a", []), 0, lost), records.episode_record(row("b", []), 0, sample(answer([])))]
+    assert recs[0]["request_error"].startswith("APITimeoutError") and recs[1]["request_error"] is None
+    assert records.episode_summary(recs)["generation_errors"] == 1
+    limits = {"max_generation_errors": 0, "max_episode_errors": 0, "max_request_timeouts": 0}
+    assert records.validity(recs, 0, limits) == {
+        "valid": False,
+        "generation_errors": 1,
+        "episode_errors": 0,
+        "request_timeouts": 0,
+    }
+    assert records.validity(recs[1:], 0, limits)["valid"]
+    assert not records.validity(recs[1:], 1, limits)["valid"]
+
+
+def test_a_driver_fault_counts_as_a_generation_error():
+    faulted = {"reward": None, "success": None, "stats": {}, "generation_error": "ConnectError"}
+    assert records.episode_summary([records.episode_record(row("a", []), 0, faulted)])["generation_errors"] == 1
+
+
 SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
 
 
@@ -109,39 +131,6 @@ def test_split_metrics_refuse_seeds_that_played_different_images():
     ]
     with pytest.raises(ValueError, match="different images"):
         records.split_metrics(recs, SAMPLING, resamples=5)
-
-
-MANIFEST = [
-    {"image": f"arc/dev/s{i}.png", "split": "dev", "patient_id": f"p{i % 3}", "sequence": "T2", "boxes": []}
-    for i in range(10)
-] + [{"image": "arc/train/t.png", "split": "train", "patient_id": "q", "sequence": "T1", "boxes": []}]
-
-
-def test_brain_val_reads_the_dev_split_only_with_the_training_prompt():
-    rows = records.brain_val_rows(MANIFEST, 0, 0)
-    assert len(rows) == 10 and all("/dev/" in r["image"] for r in rows)
-    assert rows[0]["prompt"] == "A T2 brain MRI slice. Find every focal lesion and give its bounding box."
-    assert rows[0]["image"].startswith("brain_v3b/slices/") and rows[0]["case"].startswith("p")
-
-
-def test_limit_draws_the_same_subset_whatever_the_manifest_order():
-    a = records.brain_val_rows(MANIFEST, 4, seed=0)
-    b = records.brain_val_rows(list(reversed(MANIFEST)), 4, seed=0)
-    assert [r["image"] for r in a] == [r["image"] for r in b] and len(a) == 4
-    assert [r["image"] for r in records.brain_val_rows(MANIFEST, 4, seed=1)] != [r["image"] for r in a]
-
-
-def test_nova_rows_cluster_by_case_and_never_show_the_caption():
-    manifest = [
-        {"image": "hf/images/case0001_001.png", "case_id": "case0001", "boxes": [[1, 2, 3, 4]], "caption": "T2"}
-    ]
-    (only,) = records.nova_rows(manifest, 0, 0)
-    assert only == {
-        "image": "nova/hf/images/case0001_001.png",
-        "case": "case0001",
-        "prompt": records.NOVA_PROMPT,
-        "gold": [[1, 2, 3, 4]],
-    }
 
 
 def test_each_seed_pass_sends_its_own_seed_with_the_penalties_off():

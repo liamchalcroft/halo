@@ -1,0 +1,21 @@
+# The localiser's eval protocol as Halo's rollout reads it: the chat template, the environment and the per-turn and
+# per-episode budgets. medimg/eval/contract.toml pins this file by sha256 and restates its numbers; the eval refuses a
+# run where the two disagree. The eval replaces model_name_or_path with its --model and sets the sandbox backend.
+model_name_or_path: Qwen/Qwen3.5-4B
+chat_template: jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja
+
+environment_type: brain_localiser
+max_turns: 8
+environment_kwargs:
+  gold_field: boxes
+  outcome_weight: 0.98
+  evidence_weight: 0.02
+rewards:
+  - source: environment
+
+rollout_max_tokens: 3072
+rollout_max_thinking_tokens: 2048
+rollout_max_episode_tokens: 8192
+
+images_field: image
+context_fields: [boxes]
