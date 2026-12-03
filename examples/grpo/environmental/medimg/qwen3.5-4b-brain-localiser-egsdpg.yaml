@@ -3,7 +3,7 @@
 # reading its hint (agent-docs/training-methods/async-grpo/objective.md#epistemic-opd-term). `evidence` hints a turn
 # with the gold boxes of the lesions earlier tool calls brought to light; the controls are CLI overrides:
 #   --epistemic_gate_mode=all_turns   every gold box on every turn (the unconditional clairvoyant teacher)
-#   --epistemic_gate_mode=off         plain MaxRL arm B (no teacher pass)
+#   --epistemic_gate_mode=off --sdpg_beta_base=0.5   plain MaxRL arm B (no teacher pass; off refuses a non-default beta)
 # Full fine-tune; the -lora sibling trains r32 adapters. Pilot rollout caps (training only; evals keep their own
 # budgets).
 # On Hugging Face Jobs (rtx-pro-6000x2 on the Blackwell image; tool cells confined on the job's host):
@@ -27,6 +27,9 @@ environment_kwargs:
   gold_field: boxes
   outcome_weight: 0.98
   evidence_weight: 0.02
+  # Training only (the eval contract keeps its own): no credit for an empty answer on a slice whose hemispheres
+  # went unexamined, so answering empty on the first turn is no shortcut on lesion-free slices.
+  unexamined_negative_credit: 0.0
   # Each cell a process as an unprivileged uid of its own (medimg.env.confined_sandbox): no groups, capabilities or
   # sockets, an empty environment, 512 MiB of address space; the HF job closes the inputs (gold boxes), caches and
   # checkout to every uid but root. Needs a root launcher that locks its host: HF Jobs (bubblewrap does not run there).
@@ -45,7 +48,7 @@ rollout_actor_budget: 32
 rollout_temperature: 1.0
 rollout_max_tokens: 1536
 rollout_max_thinking_tokens: 1024
-rollout_max_episode_tokens: 4096
+rollout_max_episode_tokens: 8192
 request_timeout: 120.0
 episode_timeout: 360.0
 enable_prefetch: false
@@ -60,18 +63,20 @@ context_fields: [boxes]
 
 # --- GRPO (4 prompts x 8 generations per step: 1 row x 32 accumulation steps = 32 completions) ---
 num_generations: 8
-beta: 0.0
+# A small KL anchor to the SFT reference, so one batch cannot wipe out tool calling.
+beta: 0.01
 scale_rewards: none
 use_maxrl: true
 use_chunked_grpo_logprobs: true
 
 # --- Epistemic OPD term (the environment writes trajectory.info["epistemic_hints"]) ---
-# At the term's defaults: beta 0.5, held to the last fifth of max_steps and decayed to 0 along a cosine, reverse KL.
+# beta 0.15 (sdpg_beta_base), held to the last fifth of max_steps and decayed to 0 along a cosine, reverse KL.
 epistemic_gate_mode: evidence
+sdpg_beta_base: 0.15
 
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 32
-learning_rate: 5.0e-06
+learning_rate: 2.0e-06
 lr_scheduler_type: constant
 warmup_steps: 0
 max_steps: 25  # beta holds for 20 steps and decays to 0 over the last 5

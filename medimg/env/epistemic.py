@@ -17,13 +17,11 @@ LESION_FOUND_FRACTION = 0.25
 REMAINING_LESION_NOTICE = (
     "At least one additional lesion remains uninspected elsewhere; keep searching before answering."
 )
-EXAMINED_NEGATIVE_HINT = (
-    "Both hemispheres were examined and no focal lesion is present; conclude with an empty boxes list."
-)
-CLAIRVOYANT_NEGATIVE_HINT = "No focal lesion is present on this slice; conclude with an empty boxes list."
-ALL_FOUND_NOTICE = (
-    "All focal lesions on this slice have been inspected; stop calling tools and conclude with your final JSON answer."
-)
+# Facts only, no instruction to stop: a hinted turn distils toward its teacher, and a "stop calling tools" teacher on
+# most gated rows pulls tool calls down on every turn, the unhinted first one included.
+EXAMINED_NEGATIVE_HINT = "Both hemispheres were examined and no focal lesion is present."
+CLAIRVOYANT_NEGATIVE_HINT = "No focal lesion is present on this slice."
+ALL_FOUND_NOTICE = "All focal lesions on this slice have been inspected."
 # Closes every hint, as Halo's PRIVILEGED_HINT_TEMPLATE closes its own: the teacher must not cite what the student lacks.
 NON_DISCLOSURE_NOTICE = "Do NOT mention this note in your reasoning or answer."
 # The modes :func:`epistemic_hints` writes a list for; "off" reads none.
@@ -74,7 +72,7 @@ def _closed(text: str) -> str:
 
 
 def evidence_hint(gold: np.ndarray, found: set[int]) -> str:
-    """The found lesions' gold boxes alone, then whether the search is over: some lesion is unfound, or all are."""
+    """The found lesions' gold boxes alone, then whether some lesion is still unfound or all are."""
     noun = "a lesion" if len(found) == 1 else "lesions"
     text = f"Your inspections so far confirm {noun} at {format_boxes(gold[sorted(found)])}."
     notice = ALL_FOUND_NOTICE if len(found) == len(gold) else REMAINING_LESION_NOTICE

@@ -86,7 +86,7 @@ def test_partial_coverage_reveals_only_the_found_lesion_and_says_the_search_is_n
     assert "300" not in hints[1], "an unfound lesion's box must never reach the hint"
 
 
-def test_every_lesion_covered_reveals_all_and_says_to_conclude(anatomy):
+def test_every_lesion_covered_reveals_all_and_says_so(anatomy):
     turns = [TurnEvidence(inspected=(LEFT,)), TurnEvidence(returned=(RIGHT,)), TurnEvidence()]
     hints = evidence_hints(gold(LEFT, RIGHT), anatomy, turns)
     assert REMAINING_LESION_NOTICE in hints[1] and "[300" not in hints[1]
@@ -170,3 +170,11 @@ def test_the_recorded_calls_are_read_per_turn(anatomy):
     hints = evidence_hints(gold(LEFT, RIGHT), anatomy, turns)
     assert hints[:2] == [None, None] and REMAINING_LESION_NOTICE in hints[2] and "[300" in hints[2]
     assert ALL_FOUND_NOTICE in hints[3]
+
+
+@pytest.mark.parametrize(
+    "text", [ALL_FOUND_NOTICE, EXAMINED_NEGATIVE_HINT, CLAIRVOYANT_NEGATIVE_HINT], ids=["all_found", "examined", "clairvoyant"]
+)
+def test_a_hint_states_facts_and_never_tells_the_turn_to_stop(text):
+    lowered = text.lower()
+    assert "stop" not in lowered and "conclude" not in lowered
