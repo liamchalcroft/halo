@@ -1,5 +1,6 @@
-"""Reward for single-slice brain lesion localisation: the final answer, box matching, the outcome score and the evidence
-term, plus the search metrics (head mask and zones, coverage, grounding, satisfaction of search, per-turn credit).
+"""Reward for single-slice brain lesion localisation: the final answer, box matching, the outcome score with its
+confidence calibration and the evidence term, plus the search metrics (head mask and zones, coverage, grounding,
+satisfaction of search, per-turn credit).
 
 Boxes are [x1, y1, x2, y2] pixel edges in the 480-pixel display frame: x right, y down, x2 and y2 exclusive.
 """
@@ -20,6 +21,8 @@ MAX_ANSWER_BOXES = 10
 MATCH_MIN_IOU = 0.1
 # Credit falls as gold_area / pred_area once a prediction is this many times larger than its gold box.
 OVERSIZE_TOLERANCE = 2.0
+# The Brier score's weight against the outcome: R_out_cal = max(0, O - CALIBRATION_WEIGHT * Brier).
+CALIBRATION_WEIGHT = 0.15
 FOCAL_MAX_FOREGROUND_FRACTION = 0.25
 GROUNDING_MIN_OVERLAP = 0.5
 GROUNDING_MAX_SCALE = 9.0
@@ -425,6 +428,14 @@ def outcome_credit(pred: np.ndarray, gold: np.ndarray, matches: list[tuple[int, 
     return credit
 
 
+def brier_score(answer: Answer, gold: np.ndarray, matches: list[tuple[int, int, float]]) -> float:
+    """mean_i (c_i - q_i)^2 over the answer's boxes, q_i being a box's outcome credit (:func:`outcome_credit`) under
+    ``matches`` and 0 for an unmatched box. The answer must hold at least one box."""
+    quality = np.zeros(len(answer.boxes))
+    quality[[i for i, _, _ in matches]] = outcome_credit(answer.boxes, gold, matches)
+    return float(np.mean((answer.confidences - quality) ** 2))
+
+
 def is_bilaterally_examined(anatomy: Anatomy, focal: np.ndarray, bilateral_global: bool) -> bool:
     """Both hemispheres examined: focal inspections cover at least ``HEMISPHERE_EXAMINED_FRACTION`` of each side's
     head pixels, or the whole-image ``symmetry_diff`` ran."""
@@ -456,12 +467,15 @@ def score_episode(
     inspections: Sequence[Inspection],
     bilateral_global: bool,
     unexamined_negative_credit: float = 0.5,
+    calibration_weight: float = CALIBRATION_WEIGHT,
 ) -> EpisodeScore:
     """O: matched credit over gold boxes plus unmatched predictions. An empty answer on a lesion-free slice scores 1
     when both hemispheres were examined (:func:`is_bilaterally_examined`), else ``unexamined_negative_credit``.
-    E: the share of gold boxes both matched by the answer and supported by an inspection (0 on a lesion-free slice,
-    where nothing needs evidence). Coverage, bilateral search, grounding and satisfaction of search are metrics only.
-    A missing or malformed answer scores 0 on both."""
+    The returned outcome is O_cal = max(0, O - ``calibration_weight`` * :func:`brier_score`), O itself when the answer
+    lists no box. E: the share of gold boxes both matched by the answer and supported by an inspection (0 on a
+    lesion-free slice, where nothing needs evidence). Coverage, bilateral search, grounding and satisfaction of search
+    are metrics only. A missing or malformed answer, one with a missing or out-of-range confidence included, scores 0
+    on both, so leaving confidences out never escapes the calibration term."""
     shape = anatomy.foreground.shape
     boxes = np.array([i.box for i in inspections], float).reshape(-1, 4)
     focal = np.array([b for b in boxes if is_focal(b, anatomy)], float).reshape(-1, 4)
@@ -488,7 +502,12 @@ def score_episode(
         outcome = 1.0 if examined else unexamined_negative_credit
     else:
         outcome = float(outcome_credit(pred, gold, matches).sum() / denominator)
-    if not len(pred):
+    calibrated = outcome
+    if len(pred):
+        brier = brier_score(answer, gold, matches)
+        calibrated = max(0.0, outcome - calibration_weight * brier)
+        metrics["brier_score"] = brier
+    else:
         metrics["empty_answer_examined"] = float(examined)
     found = np.zeros(len(gold), bool)
     found[[j for _, j, _ in matches]] = True
@@ -498,6 +517,7 @@ def score_episode(
     metrics.update(
         {
             "r_out": outcome,
+            "r_out_cal": calibrated,
             "r_evidence": evidence,
             "predicted_boxes": float(len(pred)),
             "search_complete": float(answer.search_complete),
@@ -515,7 +535,7 @@ def score_episode(
         metrics["grounded_tp_fraction"] = float(np.mean([grounded[i] for i, _, _ in detections]))
     if len(gold) >= 2 and detections:
         metrics["sos_miss"] = float(len(detections) < len(gold))
-    return EpisodeScore(outcome, evidence, metrics)
+    return EpisodeScore(calibrated, evidence, metrics)
 
 
 def _hit_lesions(boxes: Sequence[Sequence[float]], lesions: list[np.ndarray], shape: tuple[int, int]) -> set[int]:

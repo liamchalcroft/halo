@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+import time
 import types
 
 import numpy as np
@@ -35,9 +36,21 @@ def run_cell(workdir, code: str, nonce: str | None = None) -> tools.CellOutcome 
         cwd=workdir,
         timeout=60,
     )
-    outcome = tools.parse_cell_output(completed.stdout, nonce)
+    outcome = tools.parse_cell_output(completed.stdout, nonce, (480, 480))
     assert completed.returncode == (0 if outcome.ok else tools.CELL_FAILED_EXIT)
     return outcome
+
+
+def run_cell_stdout(workdir, code: str, nonce: str) -> str:
+    completed = subprocess.run(
+        [sys.executable, "-s", "-E", "main.py"],
+        input=tools.cell_stdin(nonce, code),
+        capture_output=True,
+        text=True,
+        cwd=workdir,
+        timeout=60,
+    )
+    return completed.stdout
 
 
 # Slice regions
@@ -56,6 +69,9 @@ def run_cell(workdir, code: str, nonce: str | None = None) -> tools.CellOutcome 
         ((None, slice(2, 4), slice(6, 8)), (6, 2, 8, 4)),
         (([3, 40, 9], slice(0, 2)), (0, 3, 2, 41)),
         ((slice(20, 10), slice(None)), None),
+        ((True, slice(100, 110)), (0, 100, 480, 110)),
+        ((False, slice(100, 110)), None),
+        ((slice(5, 9), Ellipsis, None), (0, 5, 480, 9)),
     ],
 )
 def test_region_of_key_bounds_the_selection(key, region):
@@ -67,6 +83,8 @@ def test_region_of_a_boolean_mask_is_its_bounding_box():
     mask[100:120, 200:230] = True
     mask[150, 210] = True
     assert region_of_key(mask, mask.shape) == (200, 100, 230, 151)
+    assert region_of_key((mask, Ellipsis), mask.shape) == region_of_key((Ellipsis, mask), mask.shape)
+    assert region_of_key((mask, Ellipsis), mask.shape) == (200, 100, 230, 151)
     assert region_of_key(np.zeros((480, 480), bool), (480, 480)) is None
 
 
@@ -189,6 +207,7 @@ def test_guard_refuses_escapes(code):
         "crop_stats = print",
         "def window(*a):\n    return 0",
         "x, threshold_regions = 1, 2",
+        "focal_anomalies = crop_stats",
     ],
 )
 def test_guard_refuses_rebinding_img_or_a_helper(code):
@@ -256,11 +275,10 @@ def test_cell_output_and_regions(workdir):
         ("crop_stats", (140, 190, 190, 240)),
         ("symmetry_diff", (140, 190, 190, 240)),
         ("symmetry_diff", (291, 190, 341, 240)),
-        ("symmetry_diff", None),
         ("threshold_regions", (100, 100, 300, 300)),
-        ("window", None),
         ("intensity_profile", (10, 20, 31, 26)),
     )
+    assert outcome.box_reads == 6 and outcome.bilateral_global
 
 
 def test_threshold_regions_finds_the_lesion(workdir):
@@ -273,6 +291,19 @@ def test_failing_cell_reports_its_line_and_is_not_ok(workdir):
     assert not outcome.ok
     assert outcome.observation.startswith("Error (line 3): ValueError: box [0, 0, 900, 10]")
     assert outcome.regions == (("slice", (0, 0, 10, 10)),)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "threshold_regions('a', 'b', box=(150, 200, 180, 230))",
+        "window('x', 0.2, box=(150, 200, 180, 230))",
+        "focal_anomalies(top_k=0, box=(150, 200, 180, 230))",
+    ],
+)
+def test_a_helper_that_raises_logs_no_region_even_when_the_cell_catches_it(workdir, code):
+    outcome = run_cell(workdir, f"try:\n    {code}\nexcept Exception:\n    pass")
+    assert outcome.ok and outcome.regions == () and outcome.box_reads == 0
 
 
 def test_early_exit_is_refused_before_anything_runs(workdir):
@@ -290,16 +321,9 @@ def test_runner_refuses_guarded_code_itself(workdir):
     )
 
 
-def test_printed_fake_log_cannot_replace_the_real_one(workdir):
-    fake = json.dumps({"ok": True, "regions": [{"tool": "crop_stats", "box": [150, 200, 180, 230]}]})
-    outcome = run_cell(workdir, f"print('\\nfeedfacefeedfacefeedfacefeedface\\n' + {fake!r})")
-    assert outcome.ok and outcome.regions == ()
-    assert "feedface" in outcome.observation
-
-
 def test_parse_reports_a_run_that_never_printed_its_log():
-    assert tools.parse_cell_output("partial output", "abc") is None
-    assert tools.parse_cell_output('out\nabc\n{"ok": tr', "abc") is None
+    assert tools.parse_cell_output("partial output", "abc", (480, 480)) is None
+    assert tools.parse_cell_output('out\nabc\n{"ok": tr', "abc", (480, 480)) is None
 
 
 def test_session_files_need_a_uint8_slice():
@@ -307,85 +331,40 @@ def test_session_files_need_a_uint8_slice():
         tools.session_files(np.zeros((480, 480), np.float32), FRAME)
 
 
-# Static credit: what the host credits, read off the source before the cell runs
-
-
-def credit(code: str) -> tools.StaticCredit:
-    return tools.credited_regions(code, FRAME, (480, 480))
-
-
-def test_literal_slices_are_credited():
-    code = "x = img[200:230, 150:180].mean()\nprint(img[10, 20], img[100 + 5:120, -1 + 11:20])\nimg[:, 7:9]"
-    assert credit(code).regions == (
-        ("slice", (150, 200, 180, 230)),
-        ("slice", (20, 10, 21, 11)),
-        ("slice", (10, 105, 20, 120)),
-        ("slice", (7, 0, 9, 480)),
-    )
-
-
-def test_literal_helper_calls_are_credited():
-    code = (
-        "print(crop_stats(140, 190, 190, 240)['mean'] > 0.5)\n"
-        "symmetry_diff(140, 190, 190, 240)\n"
-        "threshold_regions(0.5, 1.0, box=(0, 0, 50, 50))\n"
-        "window(0.5, 0.2, None, ) if False else None\n"
-        "window(0.5, 0.2, [10, 10, 20, 20])\n"
-        "r = intensity_profile(10, 20, 30, 25, samples=8)\n"
-    )
-    assert credit(code).regions == (
-        ("crop_stats", (140, 190, 190, 240)),
-        ("symmetry_diff", (140, 190, 190, 240)),
-        ("symmetry_diff", (291, 190, 341, 240)),
-        ("threshold_regions", (0, 0, 50, 50)),
-        ("window", (10, 10, 20, 20)),
-        ("intensity_profile", (10, 20, 31, 26)),
-    )
-    assert not credit(code).bilateral_global
-    assert credit("d = symmetry_diff()").bilateral_global
-    assert credit("crop_stats(x1=1, y1=2, x2=3, y2=4)").regions == (("crop_stats", (1, 2, 3, 4)),)
+# Runtime credit: the regions the runner logs as the cell's reads run
 
 
 @pytest.mark.parametrize(
-    "code",
+    ("code", "region"),
     [
-        "x = 10\nimg[x:x + 10, 0:10]",
-        "crop_stats(0, 0, 10, 10 * n)",
-        "for y in range(0, 480, 60):\n    crop_stats(0, y, 60, y + 60)",
-        "while False:\n    img[0:10, 0:10]",
-        "[crop_stats(0, 0, 10, 10) for _ in range(1)]",
-        "def look():\n    return crop_stats(0, 0, 10, 10)\nlook()",
-        "(lambda: img[0:10, 0:10])()",
-        "if True:\n    crop_stats(0, 0, 10, 10)",
-        "try:\n    crop_stats(0, 0, 10, 10)\nexcept Exception:\n    pass",
-        "flag = False\nflag and crop_stats(0, 0, 10, 10)",
-        "None if True else crop_stats(0, 0, 10, 10)",
-        "1 > 2 > crop_stats(0, 0, 10, 10)['mean']",
-        "look = crop_stats\nlook(0, 0, 10, 10)",
-        "crop_stats(*[0, 0, 10, 10])",
-        "img[0.5:10, 0:10]",
-        "crop_stats(0, 0, 900, 10)",
-        "window(0.5, 0.2)",
-        "crop_stats = print\ncrop_stats(0, 0, 10, 10)",
-        "img[0:10, 0:10]\nimg = img * 2",
+        ("x = 150\nimg[200:230, x:x + 30]", ("slice", (150, 200, 180, 230))),
+        ("for y in range(200, 201):\n    crop_stats(150, y, 180, y + 30)", ("crop_stats", (150, 200, 180, 230))),
+        ("def look(b):\n    return crop_stats(*b)\nlook([150, 200, 180, 230])", ("crop_stats", (150, 200, 180, 230))),
+        ("[window(0.5, 0.2, box=(150, 200, 180, 230)) for _ in range(1)]", ("window", (150, 200, 180, 230))),
+        ("if img.max() > 0:\n    img[img > 0.97]", ("slice", (150, 200, 180, 230))),
+        (
+            "box = threshold_regions(0.97, 1.0, min_area=50)['regions'][0]['box']\nprint(crop_stats(*box)['mean'])",
+            ("crop_stats", (150, 200, 180, 230)),
+        ),
+        ("look = crop_stats\nlook(150, 200, 180, 230)", ("crop_stats", (150, 200, 180, 230))),
     ],
 )
-def test_computed_indirect_or_conditional_reads_earn_no_credit(code):
-    assert credit(code).regions == ()
+def test_computed_looped_and_refined_reads_are_logged(workdir, code, region):
+    outcome = run_cell(workdir, code)
+    assert outcome.ok and outcome.regions == (region,)
 
 
-def test_credit_is_capped_per_cell_in_source_order():
-    code = "\n".join(f"crop_stats({10 * i}, 0, {10 * i + 10}, 10)" for i in range(10))
-    regions = credit(code).regions
-    assert len(regions) == tools.CREDITED_REGIONS_PER_CELL
-    assert [box[0] for _, box in regions] == [0, 10, 20, 30, 40, 50]
-
-
-def test_loop_tiling_earns_no_coverage_even_though_it_reads_everything(workdir):
+def test_the_log_keeps_the_first_regions_in_run_order_and_counts_the_rest(workdir):
     code = "for y in range(0, 480, 60):\n    for x in range(0, 480, 60):\n        img[y:y + 60, x:x + 60].mean()"
-    assert len(run_cell(workdir, code).regions) == 64
+    outcome = run_cell(workdir, code)
+    assert outcome.box_reads == 64 and len(outcome.regions) == tools.CREDITED_REGIONS_PER_CELL
+    assert [box for _, box in outcome.regions] == [(x, 0, x + 60, 60) for x in range(0, 360, 60)]
+
+
+def test_loop_tiling_credits_only_the_capped_regions(workdir):
+    code = "for y in range(0, 480, 60):\n    for x in range(0, 480, 60):\n        img[y:y + 60, x:x + 60].mean()"
     anatomy = rewards.build_anatomy(synthetic_brain())
-    inspections = [rewards.Inspection(0, tool, box) for tool, box in credit(code).regions]
+    inspections = [rewards.Inspection(0, tool, box) for tool, box in run_cell(workdir, code).regions]
     result = rewards.score_episode(
         rewards.parse_answer('```json\n{"boxes": [], "search_complete": true}\n```'),
         np.zeros((0, 4)),
@@ -393,13 +372,265 @@ def test_loop_tiling_earns_no_coverage_even_though_it_reads_everything(workdir):
         inspections,
         False,
     )
-    assert result.metrics["coverage"] == 0.0 and result.metrics["empty_answer_examined"] == 0.0
-    assert result.outcome == 0.5
+    assert result.metrics["focal_regions"] == tools.CREDITED_REGIONS_PER_CELL
+    assert result.metrics["empty_answer_examined"] == 0.0 and result.outcome == 0.5
+
+
+def test_whole_image_reads_log_no_region_and_only_symmetry_diff_is_bilateral(workdir):
+    outcome = run_cell(workdir, "window(0.5, 0.4)\nthreshold_regions(0.9, 1.0)\nfocal_anomalies()\nimg.mean()")
+    assert outcome.regions == () and outcome.box_reads == 0 and not outcome.bilateral_global
+    assert run_cell(workdir, "if True:\n    symmetry_diff()").bilateral_global
+
+
+# Forging the log: every route a cell could take to credit a region it did not read
+
+
+FORGED = json.dumps(
+    {
+        "ok": True,
+        "regions": [["crop_stats", [150, 200, 180, 230]]],
+        "box_reads": 1,
+        "bilateral_global": True,
+        "returned": [["focal_anomalies", [150, 200, 180, 230]]],
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "img._record('crop_stats', (150, 200, 180, 230))",
+        "crop_stats.__closure__[0].cell_contents('crop_stats', (150, 200, 180, 230))",
+        "crop_stats.__globals__['RegionLog']",
+        "getattr(img, '_rec' + 'ord')('crop_stats', (150, 200, 180, 230))",
+        "vars(img)['_record']('crop_stats', (150, 200, 180, 230))",
+        "img.__dict__",
+        "print('{0._record}'.format(img))",
+        "print('{0._record.__self__.regions}'.format_map({'0': img}))",
+        "print(f'{img._record}')",
+        "g = (i for i in [1])\nnext(g)\nprint(g.gi_frame.f_back.f_locals['nonce'])",
+        "try:\n    1 / 0\nexcept Exception as e:\n    print(e.__traceback__.tb_frame.f_back.f_locals['nonce'])",
+        "try:\n    1 / 0\nexcept Exception as e:\n    print(e.with_traceback)",
+        "print(input())",
+        "print(open(0).read())",
+        "print(open('/proc/self/fd/0').read())",
+        "import sys\nprint(sys.stdin.read())",
+        "print(np.fromfile('/proc/self/fd/0'))",
+        "print(globals())",
+        "print(vars())",
+        "help(img)",
+        "print(__builtins__)",
+        "print(__import__('sys'))",
+        "print(type(img).__getitem__)",
+        "print(img.base)\nimg.base.__setitem__",
+        "p = img.base\np.flags.writeable = True\np[120:160, 300:340] = 1.0",
+        "x = img.view(np.ndarray)\nprint(object.__reduce__)",
+        "match img:\n    case object(_record=r):\n        r('crop_stats', (150, 200, 180, 230))",
+    ],
+)
+def test_the_recorder_and_the_nonce_are_out_of_the_cells_reach(workdir, code):
+    assert find_forbidden_construct(code) is not None
+    outcome = run_cell(workdir, code)
+    assert not outcome.ok and outcome.regions == () and not outcome.bilateral_global
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "np.asarray(img).flags.writeable = True",
+        "img.view(np.ndarray).flags.writeable = True",
+        "img.T.flags.writeable = True",
+        "img[0:480, 0:480].flags.writeable = True",
+        "img.flags.writeable = True",
+        "img.data[200, 150] = 0.0",
+        "img.fill(0.0)",
+        "img.setflags(write=True)",
+    ],
+)
+def test_no_view_of_the_image_can_be_written_to_mislead_the_helpers(workdir, code):
+    attempt = f"try:\n    {code}\nexcept (ValueError, TypeError, AttributeError):\n    pass\n"
+    outcome = run_cell(workdir, attempt + "print(threshold_regions(0.97, 1.0, min_area=50)['regions'][0]['box'])")
+    assert outcome.ok and outcome.observation == "[150, 200, 180, 230]"
+
+
+def test_even_past_the_guard_the_images_buffer_cannot_be_made_writeable():
+    namespace = tools.build_namespace(np.zeros((480, 480), np.float32), FRAME, tools.RegionLog())
+    owner = namespace["img"]
+    while owner.base is not None and isinstance(owner.base, np.ndarray):
+        owner = owner.base
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        owner.flags.writeable = True
+
+
+def test_a_finaliser_the_cell_leaves_never_runs_inside_the_runner(workdir):
+    """A collection landing while the runner writes the log (forced here by allocating there) finds nothing to run."""
+    child = (
+        "import radlib\n"
+        "to_json = radlib.RegionLog.to_json\n"
+        "def allocating(self, ok):\n"
+        "    padding = [[] for _ in range(100000)]\n"
+        "    return to_json(self, ok)\n"
+        "radlib.RegionLog.to_json = allocating\n"
+        "radlib.main()\n"
+    )
+    cell = (
+        "def g():\n    try:\n        yield 1\n    finally:\n        crop_stats(150, 200, 180, 230)\n"
+        "cycle = [g()]\ncycle.append(cycle)\nnext(cycle[0])\ndel cycle"
+    )
+    nonce = tools.new_nonce()
+    completed = subprocess.run(
+        [sys.executable, "-s", "-E", "-c", child],
+        input=tools.cell_stdin(nonce, cell),
+        capture_output=True,
+        text=True,
+        cwd=workdir,
+        timeout=60,
+    )
+    outcome = tools.parse_cell_output(completed.stdout, nonce, (480, 480))
+    assert outcome.ok and outcome.regions == () and outcome.box_reads == 0
+
+
+def test_the_cell_namespace_names_no_log_and_no_nonce(workdir):
+    outcome = run_cell(workdir, "print(sorted(n for n in dir() if 'log' in n.lower() or 'nonce' in n.lower()))")
+    assert outcome.ok and outcome.observation == "[]"
+
+
+def test_stdin_is_drained_before_the_cell_runs(workdir):
+    """A cell handed ``sys`` and let past the guard still reads no nonce: the runner reads all of stdin first."""
+    child = (
+        "import sys\n"
+        "import radlib\n"
+        "build = radlib.build_namespace\n"
+        "radlib.build_namespace = lambda *args: {**build(*args), 'sys': sys}\n"
+        "radlib.find_forbidden_construct = lambda code: None\n"
+        "radlib.main()\n"
+    )
+    nonce = tools.new_nonce()
+    completed = subprocess.run(
+        [sys.executable, "-s", "-E", "-c", child],
+        input=tools.cell_stdin(nonce, "print(repr(sys.stdin.read()))"),
+        capture_output=True,
+        text=True,
+        cwd=workdir,
+        timeout=60,
+    )
+    assert tools.parse_cell_output(completed.stdout, nonce, (480, 480)).observation == "''"
+
+
+def test_a_printed_log_without_the_nonce_is_ignored(workdir):
+    outcome = run_cell(workdir, f"print('\\nfeedfacefeedfacefeedfacefeedface\\n' + {FORGED!r})")
+    assert outcome.ok and outcome.regions == () and not outcome.bilateral_global
+    assert "feedface" in outcome.observation
+
+
+def test_a_log_printed_under_a_guessed_nonce_is_not_the_real_one(workdir):
+    nonce = tools.new_nonce()
+    guess = tools.new_nonce()
+    stdout = run_cell_stdout(workdir, f"print('\\n{guess}\\n' + {FORGED!r})", nonce)
+    outcome = tools.parse_cell_output(stdout, nonce, (480, 480))
+    assert outcome.regions == () and not outcome.bilateral_global
+    assert tools.parse_cell_output(stdout, guess, (480, 480)) is None
+
+
+def test_nothing_the_cell_leaves_behind_prints_after_the_log(workdir):
+    nonce = tools.new_nonce()
+    code = "def g():\n    try:\n        yield 1\n    finally:\n        print('late')\nit = g()\nnext(it)"
+    stdout = run_cell_stdout(workdir, code, nonce)
+    empty = {"ok": True, "regions": [], "box_reads": 0, "bilateral_global": False, "returned": []}
+    assert stdout == f"\n{nonce}\n{json.dumps(empty)}\n"
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        {"ok": True, "regions": [["crop_stats", [150, 200, 180, 230]]], "box_reads": 1},
+        {"ok": True, "regions": [["crop_stats", [150, 200, 180, 230]]], "box_reads": 1, "bilateral_global": 1},
+        {"ok": "yes", "regions": [], "box_reads": 0, "bilateral_global": False},
+        {"ok": True, "regions": [["peek", [150, 200, 180, 230]]], "box_reads": 1, "bilateral_global": False},
+        {"ok": True, "regions": [["crop_stats", [150, 200, 180, 481]]], "box_reads": 1, "bilateral_global": False},
+        {"ok": True, "regions": [["crop_stats", [180, 200, 150, 230]]], "box_reads": 1, "bilateral_global": False},
+        {"ok": True, "regions": [["crop_stats", [150.0, 200, 180, 230]]], "box_reads": 1, "bilateral_global": False},
+        {"ok": True, "regions": [["crop_stats", None]], "box_reads": 1, "bilateral_global": False},
+        {"ok": True, "regions": [["crop_stats", [150, 200, 180, 230]]], "box_reads": 0, "bilateral_global": False},
+        {"ok": True, "regions": [], "box_reads": 3, "bilateral_global": False},
+        {
+            "ok": True,
+            "regions": [["crop_stats", [i, 0, i + 10, 10]] for i in range(tools.CREDITED_REGIONS_PER_CELL + 1)],
+            "box_reads": tools.CREDITED_REGIONS_PER_CELL + 1,
+            "bilateral_global": False,
+        },
+        [],
+    ],
+)
+def test_the_host_refuses_a_log_unlike_the_runners(log):
+    log = {"returned": [], **log} if isinstance(log, dict) else log
+    assert tools.parse_cell_output(f"out\nabc\n{json.dumps(log)}\n", "abc", (480, 480)) is None
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [
+        None,
+        [["crop_stats", [1, 2, 3, 4]]],  # crop_stats returns no region boxes
+        [["slice", [1, 2, 3, 4]]],
+        [["focal_anomalies", [1, 2, 3, 500]]],
+        [["threshold_regions", [3, 2, 1, 4]]],
+        [["focal_anomalies", [1, 2, 3]]],
+        [["focal_anomalies", [i, 0, i + 1, 1]] for i in range(tools.RETURNED_REGIONS_PER_CELL + 1)],
+    ],
+)
+def test_the_host_refuses_returned_regions_unlike_the_runners(returned):
+    log = {"ok": True, "regions": [], "box_reads": 0, "bilateral_global": False}
+    if returned is not None:
+        log["returned"] = returned
+    assert tools.parse_cell_output(f"out\nabc\n{json.dumps(log)}\n", "abc", (480, 480)) is None
+
+
+def test_the_host_reads_a_well_formed_log():
+    log = {
+        "ok": True,
+        "regions": [["slice", [1, 2, 3, 4]]],
+        "box_reads": 1,
+        "bilateral_global": True,
+        "returned": [["threshold_regions", [5, 6, 7, 8]]],
+    }
+    outcome = tools.parse_cell_output(f"out\nabc\n{json.dumps(log)}\n", "abc", (480, 480))
+    returned = (("threshold_regions", (5, 6, 7, 8)),)
+    assert outcome == tools.CellOutcome("out", True, (("slice", (1, 2, 3, 4)),), 1, True, returned)
+
+
+def test_returned_regions_are_the_boxes_the_helpers_returned_in_run_order(workdir):
+    code = (
+        "found = threshold_regions(0.97, 1.0, min_area=50)\n"
+        "spots = focal_anomalies(top_k=2)\n"
+        "crop_stats(150, 200, 180, 230)\n"
+        "print([r['box'] for r in found['regions']] + [c['box'] for c in spots['candidates']])"
+    )
+    outcome = run_cell(workdir, code)
+    printed = json.loads(outcome.observation)
+    assert outcome.ok and printed[0] == [150, 200, 180, 230] and len(printed) == 3
+    tools_returned = ["threshold_regions"] + ["focal_anomalies"] * 2
+    assert outcome.returned == tuple((tool, tuple(box)) for tool, box in zip(tools_returned, printed, strict=True))
+    assert outcome.regions == (("crop_stats", (150, 200, 180, 230)),)
+
+
+def test_returned_regions_cannot_be_planted_by_editing_a_result(workdir):
+    code = "found = threshold_regions(0.97, 1.0, min_area=50)\nfound['regions'].append({'box': [1, 2, 3, 4]})"
+    assert run_cell(workdir, code).returned == (("threshold_regions", (150, 200, 180, 230)),)
+
+
+def test_returned_regions_are_capped_per_cell(workdir):
+    outcome = run_cell(workdir, "for _ in range(9):\n    focal_anomalies(top_k=8)")
+    assert len(outcome.returned) == tools.RETURNED_REGIONS_PER_CELL
 
 
 def test_failing_cell_exits_with_the_failure_status(workdir):
     outcome = run_cell(workdir, "crop_stats(140, 190, 190, 240)\n1 / 0")
-    assert not outcome.ok and credit("crop_stats(140, 190, 190, 240)\n1 / 0").regions
+    assert not outcome.ok and outcome.regions == (("crop_stats", (140, 190, 190, 240)),)
+
+
+def test_helper_names_are_the_helpers_built():
+    assert tuple(tools.build_helpers(np.zeros((8, 8), np.float32), FRAME, tools.RegionLog())) == tools.HELPER_NAMES
 
 
 def test_ndarray_methods_and_printing_run_in_a_fresh_cell_process():
@@ -407,7 +638,7 @@ def test_ndarray_methods_and_printing_run_in_a_fresh_cell_process():
     child = """
 import numpy as np
 from medimg.env import tools
-namespace = tools.build_namespace(np.full((480, 480), 0.5, np.float32), {"midline": 240}, lambda *a: None)
+namespace = tools.build_namespace(np.full((480, 480), 0.5, np.float32), {"midline": 240}, tools.RegionLog())
 code = "print(img.min(), img.max(), round(float(img.mean()), 2), img.std())\\nprint(img[0:1, 0:2])"
 exec(compile(code, tools.CELL_NAME, "exec"), namespace)
 """
@@ -426,3 +657,126 @@ def test_guard_hands_out_only_the_named_lazy_submodule():
     for name in ("numpy._core.multiarray", "numpy._core", "numpy.lib", "numpy.ctypeslib", "os"):
         with pytest.raises(ImportError, match="imports are limited to numpy"):
             tools._guarded_import(name, {}, {}, ("__doc__",), 0)
+
+
+# focal_anomalies
+
+
+def frame_of(image: np.ndarray) -> dict:
+    """The sandbox frame of ``image``'s estimated panels and midlines."""
+    panels = rewards.build_anatomy(image).panels
+    return {
+        "panels": [
+            {
+                "bounds": list(p.bounds),
+                "midline": None
+                if p.midline is None
+                else {
+                    "point": list(p.midline.point),
+                    "direction": list(p.midline.direction),
+                    "score": p.midline.score,
+                },
+            }
+            for p in panels
+        ]
+    }
+
+
+def helpers_for(image: np.ndarray, frame: dict | None = None, log: tools.RegionLog | None = None) -> dict:
+    pixels = (image / np.float32(255)).astype(np.float32)
+    return tools.build_helpers(pixels, frame_of(image) if frame is None else frame, log or tools.RegionLog())
+
+
+def covered_share(box, lesion) -> float:
+    inter = rewards.box_intersection(np.array([box], float), np.array([lesion], float))[0, 0]
+    return float(inter / rewards.box_area(np.array(lesion, float)))
+
+
+def test_focal_anomalies_ranks_a_subtle_small_lesion_first_where_symmetry_diff_averages_it_away():
+    lesion = (160, 150, 172, 162)
+    image = synthetic_brain(tilt_degrees=5.0, lesions=(lesion,), lesion_intensity=0.8, noise=0.03)
+    helpers = helpers_for(image)
+    best = helpers["focal_anomalies"]()["candidates"][0]
+    assert covered_share(best["box"], lesion) == 1.0
+    assert best["local_z"] > 2.5 and best["asymmetry"] > 2.5
+    assert all(covered_share(cell["box"], lesion) < 0.5 for cell in helpers["symmetry_diff"]()["most_asymmetric"])
+
+
+@pytest.mark.parametrize(
+    ("lesion", "intensity", "tilt"),
+    [
+        ((300, 180, 312, 192), 1.0, 0.0),
+        ((300, 180, 312, 192), 0.15, 5.0),
+        ((170, 300, 182, 312), 1.0, 5.0),
+        ((320, 260, 332, 272), 0.85, 0.0),
+        ((200, 330, 215, 345), 0.1, -6.0),
+    ],
+)
+def test_focal_anomalies_finds_a_small_bright_or_dark_lesion_first(lesion, intensity, tilt):
+    image = synthetic_brain(tilt_degrees=tilt, lesions=(lesion,), lesion_intensity=intensity, noise=0.03)
+    result = helpers_for(image)["focal_anomalies"]()
+    best = result["candidates"][0]
+    assert result["patch_size"] == 24 and len(result["candidates"]) == 6
+    assert covered_share(best["box"], lesion) == 1.0
+    assert np.sign(best["local_z"]) == np.sign(intensity - 0.55) and abs(best["local_z"]) > 2.5
+
+
+def test_focal_anomalies_candidates_are_separated_patches_inside_the_frame():
+    result = helpers_for(synthetic_brain(noise=0.03))["focal_anomalies"](patch_size=16, top_k=8)
+    boxes = np.array([c["box"] for c in result["candidates"]])
+    assert len(boxes) == 8 and ((boxes[:, 2] - boxes[:, 0]) == 16).all() and ((boxes[:, 3] - boxes[:, 1]) == 16).all()
+    assert (boxes >= 0).all() and (boxes <= 480).all()
+    assert not (rewards.box_iou(boxes.astype(float), boxes.astype(float)) - np.eye(len(boxes)) > 0.25).any()
+
+
+def test_focal_anomalies_falls_back_to_local_contrast_without_a_midline():
+    lesion = (300, 180, 312, 192)
+    image = synthetic_brain(lesions=(lesion,), noise=0.03)
+    no_midline = {"panels": [{"bounds": [0, 0, 480, 480], "midline": None}]}
+    candidates = helpers_for(image, no_midline)["focal_anomalies"]()["candidates"]
+    assert all(c["asymmetry"] is None for c in candidates)
+    assert covered_share(candidates[0]["box"], lesion) == 1.0
+
+
+def test_focal_anomalies_searches_only_its_box_and_logs_it():
+    log = tools.RegionLog()
+    helpers = helpers_for(synthetic_brain(lesions=((300, 180, 312, 192),), noise=0.03), log=log)
+    result = helpers["focal_anomalies"](top_k=3, box=(100, 100, 240, 240))
+    for candidate in result["candidates"]:
+        x1, y1, x2, y2 = candidate["box"]
+        assert 100 <= (x1 + x2) / 2 < 240 and 100 <= (y1 + y2) / 2 < 240
+    helpers["focal_anomalies"]()
+    assert log.regions == [("focal_anomalies", (100, 100, 240, 240))] and log.box_reads == 1
+
+
+def test_focal_anomalies_is_deterministic():
+    helpers = helpers_for(synthetic_brain(lesions=((300, 180, 312, 192),), noise=0.03))
+    assert helpers["focal_anomalies"]() == helpers["focal_anomalies"]()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"patch_size": 4}, {"patch_size": 97}, {"patch_size": 24.5}, {"patch_size": True}, {"top_k": 0}, {"top_k": 9}],
+)
+def test_focal_anomalies_refuses_out_of_range_arguments(kwargs):
+    with pytest.raises(ValueError, match="patch_size|top_k"):
+        helpers_for(synthetic_brain())["focal_anomalies"](**kwargs)
+
+
+def test_focal_anomalies_stays_well_inside_the_cell_timeout():
+    helpers = helpers_for(synthetic_brain(tilt_degrees=5.0, lesions=((300, 180, 312, 192),), noise=0.03))
+    seconds = []
+    for _ in range(3):
+        start = time.perf_counter()
+        helpers["focal_anomalies"]()
+        seconds.append(time.perf_counter() - start)
+    assert min(seconds) < 1.0, seconds
+
+
+def test_a_cell_refines_a_focal_anomaly_and_is_credited_for_it(workdir):
+    code = "spot = focal_anomalies()['candidates'][0]['box']\nprint(spot, crop_stats(*spot)['mean'] > 0.9)"
+    outcome = run_cell(workdir, code)
+    spot = json.loads(outcome.observation.rsplit(" ", 1)[0])
+    assert outcome.ok and outcome.observation.endswith("True")
+    assert covered_share((150, 200, 180, 230), spot) == 1.0
+    assert outcome.regions == (("crop_stats", tuple(spot)),)

@@ -182,17 +182,18 @@ def _weighted(rng: np.random.Generator, weights: dict[int, float]) -> int:
     return int(rng.choice(keys, p=np.array([weights[k] for k in keys]) / sum(weights.values())))
 
 
-def _credited(reads: list[Read], frame: dict, shape: tuple[int, int]) -> int:
-    return len(tools.credited_regions("\n".join(read.line for read in reads), frame, shape).regions)
+def _credited(reads: list[Read], regions: Callable[[Read], int]) -> int:
+    return min(tools.CREDITED_REGIONS_PER_CELL, sum(regions(read) for read in reads))
 
 
-def _pack(groups: list[list[Read]], frame: dict, shape: tuple[int, int]) -> list[list[Read]]:
+def _pack(groups: list[list[Read]], regions: Callable[[Read], int]) -> list[list[Read]]:
     """Groups of reads as calls, a group never split, a group joining the call before it only when the environment
-    still credits every region of both there (:func:`tools.credited_regions` caps a cell)."""
+    still credits every region of both there (``tools.CREDITED_REGIONS_PER_CELL`` caps a cell); ``regions`` is how
+    many boxed regions a read logs."""
     calls: list[list[Read]] = []
     for group in groups:
-        if calls and _credited(calls[-1] + group, frame, shape) == _credited(calls[-1], frame, shape) + _credited(
-            group, frame, shape
+        if calls and _credited(calls[-1] + group, regions) == _credited(calls[-1], regions) + _credited(
+            group, regions
         ):
             calls[-1].extend(group)
         else:
@@ -260,14 +261,14 @@ def plan_episode(
     """The scripted search of one slice (``pixels`` in [0, 1] as a cell sees them, ``frame`` the cell's panels and
     midlines) within the environment's caps of ``max_calls`` calls a turn and ``max_tool_turns`` tool turns; None when
     the slice offers no whole-slice symmetry comparison."""
-    helpers = tools.build_helpers(pixels, frame, lambda tool, box: None)
+    log = tools.RegionLog()
+    helpers = tools.build_helpers(pixels, frame, log)
     global_read = Read("global", None, "print(symmetry_diff())")
     if not _runs(helpers, global_read):
         return None
     golds = [tuple(int(round(v)) for v in box) for box in rewards.xywh_to_xyxy(gold_xywh)]
     if not golds:
         return _plan_negative(helpers, global_read, rng)
-    shape = pixels.shape
     lesions = []
     for gold in golds:
         region = inspection_box(gold, rng)
@@ -297,8 +298,17 @@ def plan_episode(
         line = f"print(threshold_regions({lo}, {hi}, min_area={lesion.min_area}, box=({_box_text(lesion.region)})))"
         return [Read("threshold", k, line)]
 
+    counts: dict[Read, int] = {}
+
+    def regions(read: Read) -> int:
+        if read not in counts:
+            before = log.box_reads
+            _runs(helpers, read)
+            counts[read] = log.box_reads - before
+        return counts[read]
+
     def _pack_here(groups: list[list[Read]]) -> list[list[Read]]:
-        return _pack(groups, frame, shape)
+        return _pack(groups, regions)
 
     every = range(len(lesions))
     turns_wanted = _weighted(rng, LESION_TOOL_TURNS)

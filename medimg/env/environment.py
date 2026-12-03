@@ -1,8 +1,8 @@
 """The ``brain_localiser`` environment: one 2D brain MRI slice on the first user turn, a sandboxed ``python`` tool over
-the full-resolution slice whose literal, executed reads are credited as inspections, and the reward
-R = outcome_weight * O + evidence_weight * E of :mod:`medimg.env.rewards`. Coverage, bilateral search, satisfaction of
-search and per-turn credit (``info["turn_credit"]``) are logged, never rewarded. Gold boxes stay in the host's context,
-never in the sandbox, and the sandbox must confine its program unless the run opts out."""
+the full-resolution slice whose executed reads are credited as inspections, and the reward
+R = outcome_weight * O_cal + evidence_weight * E of :mod:`medimg.env.rewards`. Coverage, bilateral search, satisfaction
+of search and per-turn credit (``info["turn_credit"]``) are logged, never rewarded. Gold boxes stay in the host's
+context, never in the sandbox, and the sandbox must confine its program unless the run opts out."""
 
 import base64
 import io
@@ -77,9 +77,13 @@ halves against each other and the most asymmetric areas.
   threshold_regions(lo, hi, min_area=20, box=None): connected regions with intensity in [lo, hi].
   window(level, width, box=None): how intensities fall in a display window.
   intensity_profile(x1, y1, x2, y2, samples=16): intensities along a line.
-A read of `img` or a helper call counts as a region you examined when its coordinates are written as numbers in a \
-top-level statement of a call that runs without error, at most {tools.CREDITED_REGIONS_PER_CELL} per call; reads in \
-loops, functions or with computed coordinates still run but are not counted.
+  focal_anomalies(patch_size=24, top_k=6, box=None): up to top_k small spots (patch_size boxes) that stand out from \
+the ring of tissue around them, strongest first, each with local_z (a robust z-score against that ring) and asymmetry \
+(the same against its mirror across the midline; None where there is no mirror).
+A region you read through `img[...]` or a helper's box counts as a region you examined when the call runs without \
+error, whether its coordinates are written out or computed (in loops, functions or from earlier outputs): the first \
+{tools.CREDITED_REGIONS_PER_CELL} regions a call reads count, later ones still run but are not counted. A read with no \
+box covers no region, but symmetry_diff() with no arguments counts as comparing both sides.
 
 Read as a radiologist: take in the whole slice, examine suspicious areas closely, compare with the opposite side, and \
 keep searching after a first finding, since a slice may hold several lesions or none. Base every reported box on a \
@@ -160,9 +164,10 @@ def panel_frame(anatomy: rewards.Anatomy) -> dict:
 
 class BrainLocaliserEnvironment(NativeToolUseEnvironment):
     """Graded against the row's gold boxes (``gold_field``, NOVA's [x, y, w, h] pixels), which must be listed in the
-    run's ``context_fields``. The objective is ``outcome_weight * O + evidence_weight * E``; ``evidence_weight: 0``
-    with ``outcome_weight: 1`` is the outcome-only arm. ``tools: false`` is the tool-free arm: no tool schema, no
-    sandbox, :data:`DIRECT_SYSTEM_PROMPT`, the answer graded alike."""
+    run's ``context_fields``. The objective is ``outcome_weight * O_cal + evidence_weight * E``, O_cal being the outcome
+    less ``calibration_weight`` times the answer's Brier score; ``evidence_weight: 0`` with ``outcome_weight: 1`` is the
+    outcome-only arm. ``tools: false`` is the tool-free arm: no tool schema, no sandbox, :data:`DIRECT_SYSTEM_PROMPT`,
+    the answer graded alike."""
 
     DEFAULT_MAX_TURNS = 8
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
@@ -175,6 +180,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         outcome_weight: float = 0.98,
         evidence_weight: float = 0.02,
         unexamined_negative_credit: float = 0.5,
+        calibration_weight: float = rewards.CALIBRATION_WEIGHT,
         code_timeout: float = SANDBOX_DEFAULT_TIMEOUT,
         system_prompt: str | None = None,
         sandbox: SandboxExecutor | None = None,
@@ -193,6 +199,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             outcome_weight=outcome_weight,
             evidence_weight=evidence_weight,
             unexamined_negative_credit=unexamined_negative_credit,
+            calibration_weight=calibration_weight,
         )
         if outcome_weight + evidence_weight > 1:
             raise ValueError(
@@ -245,6 +252,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         self.outcome_weight = outcome_weight
         self.evidence_weight = evidence_weight
         self.unexamined_negative_credit = unexamined_negative_credit
+        self.calibration_weight = calibration_weight
         self.code_timeout = code_timeout
         self._slices: dict[int, tuple[np.ndarray, rewards.Anatomy, bool]] = {}
         self._sessions: dict[int, SandboxSession] = {}
@@ -276,13 +284,14 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         trajectory.info.update(
             {
                 "inspections": [],
+                "returned_regions": [],
                 "errored_turns": [],
                 "bilateral_global": False,
+                "bilateral_global_turns": [],
                 "guard_refusals": 0,
                 "lost_logs": 0,
                 "logged_regions": 0,
                 "uncredited_reads": 0,
-                "credited_unlogged": 0,
             }
         )
         return trajectory
@@ -325,11 +334,13 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         return observation
 
     def _run_cell(self, code: str) -> str:
-        """Credits the regions :func:`tools.credited_regions` reads off the source that the run's log also records,
-        and only when the run exits 0: the log, which the cell shares a process with, can withdraw credit but never add
-        it. A cell that raises, times out or is refused credits none and its turn counts as redundant. Diagnostics:
-        ``uncredited_reads`` (logged, not in the source credit) and ``credited_unlogged`` (in the source credit, not
-        logged). Sandbox faults raise by class, as every sandbox tool's do."""
+        """Credits the regions the run's log records, at most :data:`tools.CREDITED_REGIONS_PER_CELL`, and only when
+        the cell exits 0 with a well-formed log: the log is written by the runner under a per-cell nonce the cell cannot
+        read, from reads the cell cannot fake past the static guard. A cell that raises, times out or is refused credits
+        none and its turn counts as redundant. The same log gives ``returned_regions``, the boxes threshold_regions and
+        focal_anomalies returned ([turn, tool, x1, y1, x2, y2]), and ``bilateral_global_turns``, the turns that ran
+        ``symmetry_diff()``. Diagnostics: ``logged_regions`` (boxed reads) and ``uncredited_reads`` (those past the
+        cap). Sandbox faults raise by class, as every sandbox tool's do."""
         trajectory = self.active_trajectory()
         info = trajectory.info
         turn = trajectory.num_turns - 1
@@ -338,8 +349,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             info["guard_refusals"] += 1
             info["errored_turns"].append(turn)
             raise ToolCallRefused(refusal)
-        image, anatomy, _ = self._slice_for(trajectory)
-        credit = tools.credited_regions(code, panel_frame(anatomy), image.shape)
+        image, _, _ = self._slice_for(trajectory)
         nonce = tools.new_nonce()
         result = self._session_for(trajectory).run(
             tools.RUNNER, stdin=tools.cell_stdin(nonce, code), timeout=self.code_timeout, language="python"
@@ -349,23 +359,21 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             observation = format_sandbox_repl_output(result, self.code_timeout)
             info["errored_turns"].append(turn)
             return observation
-        logged = tools.parse_cell_output(result.stdout, nonce)
+        logged = tools.parse_cell_output(result.stdout, nonce, image.shape)
         observation = logged.observation if logged is not None else result.stdout.strip() or tools.NO_OUTPUT
         if failed_cell:
             info["errored_turns"].append(turn)
             return observation
-        logged_boxes = [] if logged is None else [(tool, box) for tool, box in logged.regions if box is not None]
-        info["lost_logs"] += logged is None
-        info["logged_regions"] += len(logged_boxes)
-        info["uncredited_reads"] += sum(region not in credit.regions for region in logged_boxes)
-        info["credited_unlogged"] += sum(region not in logged_boxes for region in credit.regions)
-        unconfirmed = list(logged_boxes)
-        for tool, box in credit.regions:
-            if (tool, box) in unconfirmed:
-                unconfirmed.remove((tool, box))
-                info["inspections"].append([turn, tool, *box])
-        logged_global = logged is not None and ("symmetry_diff", None) in logged.regions
-        info["bilateral_global"] |= credit.bilateral_global and logged_global
+        if logged is None or not logged.ok:
+            info["lost_logs"] += 1
+            return observation
+        info["logged_regions"] += logged.box_reads
+        info["uncredited_reads"] += logged.box_reads - len(logged.regions)
+        info["inspections"].extend([turn, tool, *box] for tool, box in logged.regions)
+        info["returned_regions"].extend([turn, tool, *box] for tool, box in logged.returned)
+        if logged.bilateral_global:
+            info["bilateral_global"] = True
+            info["bilateral_global_turns"].append(turn)
         return observation
 
     def _grade_episode(self, trajectory: Trajectory, context: dict[str, Any] | None = None) -> EpisodeGrade:
@@ -383,7 +391,15 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         inspections = [
             rewards.Inspection(turn, tool, tuple(box)) for turn, tool, *box in trajectory.info["inspections"]
         ]
-        score = rewards.score_episode(answer, gold, anatomy, inspections, trajectory.info["bilateral_global"])
+        score = rewards.score_episode(
+            answer,
+            gold,
+            anatomy,
+            inspections,
+            trajectory.info["bilateral_global"],
+            unexamined_negative_credit=self.unexamined_negative_credit,
+            calibration_weight=self.calibration_weight,
+        )
         assistant = [m for m in trajectory.messages if m.role == "assistant"]
         credit = rewards.turn_credit(
             len(assistant),
@@ -403,7 +419,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             **score.metrics,
             **{
                 key: float(trajectory.info[key])
-                for key in ("guard_refusals", "lost_logs", "logged_regions", "uncredited_reads", "credited_unlogged")
+                for key in ("guard_refusals", "lost_logs", "logged_regions", "uncredited_reads")
             },
             "image_resized": float(resized),
             "mask_fallback": float(anatomy.mask_fallback),

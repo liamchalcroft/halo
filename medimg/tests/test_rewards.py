@@ -26,8 +26,18 @@ def anatomy() -> rewards.Anatomy:
 
 
 def score(anatomy, boxes, gold_boxes, inspections=(), bilateral_global=False):
+    """The episode's score with the calibration term off: its outcome is O."""
     answer = parse_answer(answer_text(boxes))
-    return score_episode(answer, gold(*gold_boxes), anatomy, list(inspections), bilateral_global)
+    return score_episode(
+        answer, gold(*gold_boxes), anatomy, list(inspections), bilateral_global, calibration_weight=0.0
+    )
+
+
+def calibrated(anatomy, predictions, gold_boxes, **kwargs):
+    """``predictions`` are (box, confidence) pairs."""
+    payload = {"boxes": [{"box": list(b), "confidence": c} for b, c in predictions], "search_complete": True}
+    answer = parse_answer(f"```json\n{json.dumps(payload)}\n```")
+    return score_episode(answer, gold(*gold_boxes), anatomy, [], False, **kwargs)
 
 
 def crop(box, turn=0, tool="crop_stats") -> Inspection:
@@ -152,6 +162,51 @@ def test_oversized_box_pays_iou_times_area_penalty(anatomy):
 def test_extra_boxes_dilute_the_outcome(anatomy):
     decoys = [(300 + 15 * i, 50, 310 + 15 * i, 60) for i in range(9)]
     assert score(anatomy, [LESION, *decoys], [LESION]).outcome == pytest.approx(0.1)
+
+
+# Confidence calibration
+
+
+@pytest.mark.parametrize(
+    ("predictions", "gold_boxes", "raw", "brier"),
+    [
+        ([(LESION, 1.0)], [LESION], 1.0, 0.0),
+        ([(LESION, 0.5)], [LESION], 1.0, 0.25),
+        ([(LESION, 0.0)], [LESION], 1.0, 1.0),
+        ([((90, 90, 130, 130), 0.125)], [(100, 100, 120, 120)], 0.125, 0.0),  # q is the oversize-scaled credit
+        ([((90, 90, 130, 130), 1.0)], [(100, 100, 120, 120)], 0.125, 0.875**2),
+        ([(LESION, 1.0), ((300, 300, 320, 320), 0.0)], [LESION], 0.5, 0.0),  # an unmatched box has q = 0
+        ([(LESION, 1.0), ((300, 300, 320, 320), 1.0)], [LESION], 0.5, 0.5),
+        ([((300, 300, 320, 320), 0.2)], [LESION], 0.0, 0.04),
+    ],
+)
+def test_calibration_subtracts_the_weighted_brier_score(anatomy, predictions, gold_boxes, raw, brier):
+    result = calibrated(anatomy, predictions, gold_boxes)
+    expected = max(0.0, raw - rewards.CALIBRATION_WEIGHT * brier)
+    assert result.metrics["r_out"] == pytest.approx(raw)
+    assert result.metrics["brier_score"] == pytest.approx(brier)
+    assert result.outcome == result.metrics["r_out_cal"] == pytest.approx(expected)
+
+
+def test_calibration_weight_is_configurable_and_the_outcome_never_negative(anatomy):
+    false_positive = [((300, 300, 320, 320), 1.0)]
+    assert calibrated(anatomy, [(LESION, 0.5)], [LESION], calibration_weight=0.4).outcome == pytest.approx(0.9)
+    assert calibrated(anatomy, [(LESION, 0.5)], [LESION], calibration_weight=0.0).outcome == 1.0
+    result = calibrated(anatomy, false_positive, [], calibration_weight=1.0)
+    assert result.metrics["r_out"] == 0.0 and result.metrics["brier_score"] == 1.0 and result.outcome == 0.0
+
+
+def test_an_answer_with_no_boxes_is_not_calibrated(anatomy):
+    result = calibrated(anatomy, [], [], calibration_weight=1.0)
+    assert result.outcome == result.metrics["r_out"] == result.metrics["r_out_cal"] == 0.5
+    assert "brier_score" not in result.metrics
+
+
+@pytest.mark.parametrize("item", ['{"box": [150, 200, 180, 230]}', '{"box": [150, 200, 180, 230], "confidence": 1.2}'])
+def test_a_missing_or_invalid_confidence_voids_the_answer_so_calibration_cannot_be_skipped(anatomy, item):
+    answer = parse_answer(f'```json\n{{"boxes": [{item}], "search_complete": true}}\n```')
+    result = score_episode(answer, gold(LESION), anatomy, [], False)
+    assert answer is None and result.outcome == 0.0 and "r_out_cal" not in result.metrics
 
 
 def test_missing_answer_scores_zero_everywhere(anatomy):

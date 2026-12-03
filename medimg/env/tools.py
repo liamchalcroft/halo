@@ -1,7 +1,7 @@
 """The brain localiser's sandboxed Python cell: ``img`` and the helpers a cell runs against; the static guard a cell
-passes before it runs; the host's static credit of the regions a cell reads, taken from its source; and the host side
-of the exchange (session files, the stdin payload, and the runtime region log, which shares the cell's process and so
-may only withdraw credit, never add it).
+passes before it runs; the runner's log of the regions the cell's reads selected, which the runner prints after the cell
+under a per-cell nonce the cell cannot read; and the host side of the exchange (session files, the stdin payload, and
+the log's validation).
 
 This file is copied verbatim into the sandbox as ``radlib.py``, so it imports only numpy, scipy and the standard library.
 """
@@ -9,8 +9,10 @@ This file is copied verbatim into the sandbox as ``radlib.py``, so it imports on
 import ast
 import base64
 import builtins
+import gc
 import importlib
 import json
+import os
 import secrets
 import sys
 import traceback
@@ -47,7 +49,7 @@ NUMPY_LAZY_MODULES = frozenset(
     }
 )
 # Builtins that reach files, the interpreter's own state or attributes by string, and the ways to end the process
-# early (an exit skips the statements after it, which the static credit would otherwise count).
+# early (only the runner ends it, after writing the cell's log and its exit status).
 FORBIDDEN_NAMES = frozenset(
     {
         "open",
@@ -124,6 +126,7 @@ FORBIDDEN_ATTRIBUTES = frozenset(
         "exit",
         "abort",
         "mro",
+        "base",
     }
 )
 # The whole of numpy a cell sees (``np``, and ``import numpy``): pure array, math and statistics functions, constants
@@ -270,87 +273,84 @@ MAX_LISTED_REGIONS = 8
 # The runner's exit status when the cell raised: the host reads success from the exit status, never from the log.
 CELL_FAILED_EXIT = 3
 CREDITED_REGIONS_PER_CELL = 6
-# Each helper's parameters in call order, and which of them carry its region.
-HELPER_PARAMETERS = {
-    "crop_stats": ("x1", "y1", "x2", "y2"),
-    "symmetry_diff": ("x1", "y1", "x2", "y2"),
-    "threshold_regions": ("lo", "hi", "min_area", "box"),
-    "window": ("level", "width", "box"),
-    "intensity_profile": ("x1", "y1", "x2", "y2", "samples"),
-}
-PROTECTED_NAMES = frozenset({"img", *HELPER_PARAMETERS})
-# Nodes whose children always run when they do (and a single comparison): credit stops at loops, branches,
-# short-circuits (boolean operators, conditional expressions, chained comparisons), function bodies and comprehensions.
-_ALWAYS_RUN = (
-    ast.Module,
-    ast.Expr,
-    ast.Assign,
-    ast.AnnAssign,
-    ast.AugAssign,
-    ast.Call,
-    ast.keyword,
-    ast.Subscript,
-    ast.Attribute,
-    ast.BinOp,
-    ast.UnaryOp,
-    ast.Tuple,
-    ast.List,
-    ast.Set,
-    ast.Dict,
-    ast.JoinedStr,
-    ast.FormattedValue,
-    ast.Starred,
-    ast.Slice,
+HELPER_NAMES = (
+    "crop_stats",
+    "symmetry_diff",
+    "threshold_regions",
+    "window",
+    "intensity_profile",
+    "focal_anomalies",
 )
-
+PROTECTED_NAMES = frozenset({"img", *HELPER_NAMES})
+# The tools a logged region may name: ``img`` slicing and the helpers.
+REGION_TOOLS = frozenset({"slice", *HELPER_NAMES})
+# The helpers whose results list region boxes, and how many of those boxes a cell's log keeps.
+RETURNING_TOOLS = frozenset({"threshold_regions", "focal_anomalies"})
+RETURNED_REGIONS_PER_CELL = 64
+# focal_anomalies' patch sides: a patch is four blocks wide and its ring reaches one and a half patches out, so 8 is
+# the smallest patch of whole blocks and 96 the largest whose ring still fits inside a head.
+ANOMALY_PATCH_SIZES = range(8, 97)
 Record = Callable[[str, tuple[int, int, int, int] | None], None]
 
 
 @dataclass(frozen=True)
-class StaticCredit:
-    """The (tool, box) regions a cell's source reads for certain if it runs to its end, at most
-    ``CREDITED_REGIONS_PER_CELL``, and whether it compares the two halves of the image (``symmetry_diff()``)."""
-
-    regions: tuple[tuple[str, tuple[int, int, int, int]], ...]
-    bilateral_global: bool
-
-
-@dataclass(frozen=True)
 class CellOutcome:
-    """What the model reads, whether the cell ran to its end, and the (tool, box) regions it read; a ``None`` box is
-    a whole-image read."""
+    """What the model reads, whether the cell ran to its end, the first ``CREDITED_REGIONS_PER_CELL`` (tool, box)
+    regions its reads selected, how many boxed regions it read in all, whether it compared the image's two halves
+    (``symmetry_diff()``), and the first ``RETURNED_REGIONS_PER_CELL`` (tool, box) regions the
+    :data:`RETURNING_TOOLS` returned to it."""
 
     observation: str
     ok: bool
-    regions: tuple[tuple[str, tuple[int, int, int, int] | None], ...]
+    regions: tuple[tuple[str, tuple[int, int, int, int]], ...]
+    box_reads: int
+    bilateral_global: bool
+    returned: tuple[tuple[str, tuple[int, int, int, int]], ...]
 
 
-def _axis_span(key: object, size: int) -> tuple[int, int] | None:
-    if isinstance(key, slice):
-        indices = range(*key.indices(size))
-        return (min(indices), max(indices) + 1) if indices else None
-    array = np.asarray(key)
-    indices = np.flatnonzero(array) if array.dtype == bool else array.astype(np.int64).ravel() % size
-    return (int(indices.min()), int(indices.max()) + 1) if indices.size else None
+class RegionLog:
+    """The runner's record of a cell's reads (``record``, also ``img``'s) and of the region boxes helpers return
+    (``record_returned``). A boxed read past the first ``CREDITED_REGIONS_PER_CELL`` is only counted, and returned
+    boxes past ``RETURNED_REGIONS_PER_CELL`` are dropped, so a looping cell keeps the log small."""
+
+    def __init__(self) -> None:
+        self.regions: list[tuple[str, tuple[int, int, int, int]]] = []
+        self.box_reads = 0
+        self.bilateral_global = False
+        self.returned: list[tuple[str, tuple[int, int, int, int]]] = []
+
+    def record(self, tool: str, box: tuple[int, int, int, int] | None) -> None:
+        if box is None:
+            self.bilateral_global |= tool == "symmetry_diff"
+            return
+        self.box_reads += 1
+        if len(self.regions) < CREDITED_REGIONS_PER_CELL:
+            self.regions.append((tool, tuple(int(v) for v in box)))
+
+    def record_returned(self, tool: str, boxes: list[list[int]]) -> None:
+        room = RETURNED_REGIONS_PER_CELL - len(self.returned)
+        self.returned.extend((tool, tuple(int(v) for v in box)) for box in boxes[: max(room, 0)])
+
+    def to_json(self, ok: bool) -> str:
+        return json.dumps(
+            {
+                "ok": ok,
+                "regions": [[tool, list(box)] for tool, box in self.regions],
+                "box_reads": self.box_reads,
+                "bilateral_global": self.bilateral_global,
+                "returned": [[tool, list(box)] for tool, box in self.returned],
+            }
+        )
 
 
 def region_of_key(key: object, shape: tuple[int, int]) -> tuple[int, int, int, int] | None:
     """The (x1, y1, x2, y2) bounding box of the pixels ``key`` selects from a 2D array of ``shape``, or None when it
-    selects none. Steps and fancy indices are bounded by their extremes."""
-    parts = [part for part in (key if isinstance(key, tuple) else (key,)) if part is not None]
-    if any(part is Ellipsis for part in parts):
-        at = next(i for i, part in enumerate(parts) if part is Ellipsis)
-        parts[at : at + 1] = [slice(None)] * (3 - len(parts))
-    if len(parts) == 1 and np.asarray(parts[0]).dtype == bool and np.ndim(parts[0]) == 2:
-        rows, cols = np.nonzero(parts[0])
-        if not rows.size:
-            return None
-        return int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1
-    parts += [slice(None)] * (2 - len(parts))
-    rows, cols = _axis_span(parts[0], shape[0]), _axis_span(parts[1], shape[1])
-    if rows is None or cols is None:
+    selects none, read off the row and column of every selected pixel, so numpy's own indexing rules decide."""
+    rows = np.broadcast_to(np.arange(shape[0])[:, None], shape)[key]
+    cols = np.broadcast_to(np.arange(shape[1])[None, :], shape)[key]
+    if not np.size(rows):
         return None
-    return cols[0], rows[0], cols[1], rows[1]
+    return int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1
 
 
 def _plain(value: object) -> object:
@@ -447,9 +447,51 @@ def _mirrored_image(pixels: np.ndarray, frame: dict) -> np.ndarray:
     return mirrored
 
 
-def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, Callable]:
-    """The helpers a cell calls by name; each records the box it reads (None: the whole image) and returns a small
-    dict of rounded numbers."""
+def _block_means(array: np.ndarray, size: int) -> np.ndarray:
+    """Means over ``size`` x ``size`` blocks from the top-left, a partial last row or column of blocks dropped."""
+    rows, cols = array.shape[0] // size, array.shape[1] // size
+    blocks = array[: rows * size, : cols * size].reshape(rows, size, cols, size, *array.shape[2:])
+    return blocks.mean(axis=(1, 3))
+
+
+def _anomaly_scores(
+    pixels: np.ndarray, frame: dict, patch_size: int
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    """Per block of side ``patch_size // 4`` inside the head: its robust z against the ring of blocks from half a patch
+    to one and a half patches away (median and 1.4826 MAD over that ring's head blocks), and against its mirror block in
+    the same units (NaN where the mirror leaves the head or the panel has no midline). Returns the block side, the
+    block indices (rows, cols), and z and asymmetry per listed block; the patch around a block is left out of its ring,
+    so a lesion up to a patch wide never lowers its own contrast."""
+    side = max(2, patch_size // 4)
+    head = ndimage.binary_fill_holes(pixels > 0.05)
+    mirrored = _mirrored_image(np.stack([pixels, head.astype(np.float32)], axis=-1), frame)
+    mirror_ok = np.isfinite(mirrored[..., 0]) & (mirrored[..., 1] > 0.5) & head
+    means = _block_means(np.stack([pixels, head, np.nan_to_num(mirrored[..., 0]), mirror_ok], axis=-1), side)
+    values = np.where(means[..., 1] == 1, means[..., 0], np.nan)
+    inner, outer = patch_size // (2 * side), 3 * patch_size // (2 * side)
+    steps = np.arange(-outer, outer + 1)
+    dy, dx = (a.ravel() for a in np.meshgrid(steps, steps, indexing="ij"))
+    in_ring = np.maximum(np.abs(dy), np.abs(dx)) > inner
+    dy, dx = dy[in_ring], dx[in_ring]
+    padded = np.pad(values, outer, constant_values=np.nan)
+    rows, cols = np.nonzero(np.isfinite(values))
+    ring = padded[rows[:, None] + outer + dy, cols[:, None] + outer + dx]
+    supported = np.isfinite(ring).sum(axis=1) >= len(dy) / 4
+    rows, cols, ring = rows[supported], cols[supported], ring[supported]
+    median = np.nanmedian(ring, axis=1)
+    # 0.01 is under three grey levels: a flat ring (MAD 0) still gives a finite z.
+    scale = np.maximum(1.4826 * np.nanmedian(np.abs(ring - median[:, None]), axis=1), 0.01)
+    centre = values[rows, cols]
+    z = (centre - median) / scale
+    mirror_whole = means[rows, cols, 3] == 1
+    asymmetry = np.where(mirror_whole, (centre - means[rows, cols, 2]) / scale, np.nan)
+    return side, np.stack([rows, cols], axis=1), z, asymmetry
+
+
+def build_helpers(pixels: np.ndarray, frame: dict, log: RegionLog) -> dict[str, Callable]:
+    """The helpers a cell calls by name; each records in ``log`` the box it reads (None: the whole image), and the
+    region boxes it returns, once it has them, and returns a small dict of rounded numbers."""
+    record = log.record
     shape = pixels.shape
     head = pixels[pixels > 0.05]
     head_mean = float(head.mean()) if head.size else 0.0
@@ -457,10 +499,9 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
 
     def crop_stats(x1, y1, x2, y2):
         box = _require_box((x1, y1, x2, y2), shape)
-        record("crop_stats", box)
         values = pixels[box[1] : box[3], box[0] : box[2]]
         p05, median, p95 = np.percentile(values, [5, 50, 95])
-        return {
+        stats = {
             "box": list(box),
             "pixels": int(values.size),
             "mean": _round(values.mean()),
@@ -472,13 +513,14 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
             "max": _round(values.max()),
             "z_vs_head": _round((values.mean() - head_mean) / max(head_std, 1e-6)),
         }
+        record("crop_stats", box)
+        return stats
 
     def _global_symmetry():
         mirrored = _mirrored_image(pixels, frame)
         both = (pixels > 0.05) & (mirrored > 0.05)
         if not both.any():
             raise ValueError("no midline could be estimated for this image")
-        record("symmetry_diff", None)
         diff = np.where(both, np.abs(pixels - np.nan_to_num(mirrored)), np.nan)
         rows, cols = np.flatnonzero(both.any(axis=1)), np.flatnonzero(both.any(axis=0))
         row_edges = np.linspace(rows[0], rows[-1] + 1, 9).astype(int)
@@ -490,11 +532,13 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
                 if np.isfinite(cell).mean() >= 0.5:
                     cells.append((float(np.nanmean(cell)), [int(c0), int(r0), int(c1), int(r1)]))
         cells.sort(key=lambda item: -item[0])
-        return {
+        summary = {
             "midline_scores": [_round(p["midline"]["score"]) if p["midline"] else None for p in frame["panels"]],
             "abs_diff": _round(np.nanmean(diff)),
             "most_asymmetric": [{"box": box, "abs_diff": _round(value)} for value, box in cells[:3]],
         }
+        record("symmetry_diff", None)
+        return summary
 
     def symmetry_diff(x1=None, y1=None, x2=None, y2=None):
         corners = (x1, y1, x2, y2)
@@ -506,12 +550,10 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
         ys, xs = np.mgrid[box[1] : box[3], box[0] : box[2]].astype(float)
         mx, my = (np.rint(c).astype(int) for c in _mirror(xs, ys, midline))
         inside = (mx >= 0) & (mx < shape[1]) & (my >= 0) & (my < shape[0])
-        record("symmetry_diff", box)
-        record("symmetry_diff", mirrored)
         a = pixels[ys.astype(int)[inside], xs.astype(int)[inside]]
         b = pixels[my[inside], mx[inside]]
         spread = float(a.std() * b.std())
-        return {
+        comparison = {
             "box": list(box),
             "mirror_box": list(mirrored),
             "mean": _round(a.mean()),
@@ -521,14 +563,17 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
             "correlation": _round(((a - a.mean()) * (b - b.mean())).mean() / spread) if spread > 0 else 0.0,
             "midline_score": _round(midline["score"]),
         }
+        record("symmetry_diff", box)
+        record("symmetry_diff", mirrored)
+        return comparison
 
-    def _region(tool, box):
-        bounds = (0, 0, shape[1], shape[0]) if box is None else _require_box(box, shape)
-        record(tool, None if box is None else bounds)
-        return bounds, pixels[bounds[1] : bounds[3], bounds[0] : bounds[2]]
+    def _bounds(box):
+        return (0, 0, shape[1], shape[0]) if box is None else _require_box(box, shape)
 
     def threshold_regions(lo, hi, min_area=20, box=None):
-        (x0, y0, _, _), values = _region("threshold_regions", box)
+        bounds = _bounds(box)
+        x0, y0 = bounds[:2]
+        values = pixels[bounds[1] : bounds[3], bounds[0] : bounds[2]]
         labels, count = ndimage.label((values >= lo) & (values <= hi))
         areas = np.bincount(labels.ravel(), minlength=count + 1)[1:]
         kept = [int(k) + 1 for k in np.argsort(-areas, kind="stable") if areas[k] >= min_area]
@@ -544,19 +589,24 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
                     "mean": _round(values[rows, cols][inside].mean()),
                 }
             )
+        record("threshold_regions", None if box is None else bounds)
+        log.record_returned("threshold_regions", [region["box"] for region in listed])
         return {"count": len(kept), "regions": listed}
 
     def window(level, width, box=None):
         if width <= 0:
             raise ValueError(f"window width must be positive, got {width}")
-        _, values = _region("window", box)
+        bounds = _bounds(box)
+        values = pixels[bounds[1] : bounds[3], bounds[0] : bounds[2]]
         low = level - width / 2
-        return {
+        shares = {
             "below": _round((values < low).mean()),
             "inside": _round(((values >= low) & (values <= low + width)).mean()),
             "above": _round((values > low + width).mean()),
             "mean_display": _round(np.clip((values - low) / width, 0, 1).mean()),
         }
+        record("window", None if box is None else bounds)
+        return shares
 
     def intensity_profile(x1, y1, x2, y2, samples=16):
         height, width = shape
@@ -566,12 +616,52 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
             raise ValueError(f"samples must be between 2 and 64, got {samples}")
         xs = np.rint(np.linspace(x1, x2, int(samples))).astype(int)
         ys = np.rint(np.linspace(y1, y2, int(samples))).astype(int)
-        record("intensity_profile", (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
-        return {
+        profile = {
             "from": [int(xs[0]), int(ys[0])],
             "to": [int(xs[-1]), int(ys[-1])],
             "values": [_round(v) for v in pixels[ys, xs]],
         }
+        record("intensity_profile", (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+        return profile
+
+    def focal_anomalies(patch_size=24, top_k=6, box=None):
+        if isinstance(patch_size, bool) or not isinstance(patch_size, int | np.integer):
+            raise ValueError(f"patch_size must be an integer, got {patch_size!r}")
+        if patch_size not in ANOMALY_PATCH_SIZES:
+            raise ValueError(
+                f"patch_size must be between {ANOMALY_PATCH_SIZES[0]} and {ANOMALY_PATCH_SIZES[-1]}, got {patch_size}"
+            )
+        if not 1 <= int(top_k) <= MAX_LISTED_REGIONS:
+            raise ValueError(f"top_k must be between 1 and {MAX_LISTED_REGIONS}, got {top_k}")
+        x0, y0, x1, y1 = _bounds(box)
+        side, blocks, z, asymmetry = _anomaly_scores(pixels, frame, int(patch_size))
+        # Symmetric findings are mostly anatomy (midline, ventricles, rim): a mirror difference of the local contrast's
+        # sign adds up to twice that contrast, so a fully corroborated spot outranks a symmetric one three to one.
+        corroboration = np.minimum(np.abs(z), np.maximum(np.nan_to_num(np.sign(z) * asymmetry), 0))
+        score = np.abs(z) + 2 * corroboration
+        centres = blocks * side + side / 2
+        inside = (centres[:, 1] >= x0) & (centres[:, 1] < x1) & (centres[:, 0] >= y0) & (centres[:, 0] < y1)
+        picked: list[int] = []
+        for index in np.flatnonzero(inside)[np.argsort(-score[inside], kind="stable")]:
+            if len(picked) == int(top_k):
+                break
+            if all(np.abs(centres[index] - centres[other]).max() >= patch_size for other in picked):
+                picked.append(int(index))
+        candidates = []
+        for index in picked:
+            cy, cx = centres[index]
+            left = int(np.clip(round(cx - patch_size / 2), 0, shape[1] - patch_size))
+            top = int(np.clip(round(cy - patch_size / 2), 0, shape[0] - patch_size))
+            candidates.append(
+                {
+                    "box": [left, top, left + int(patch_size), top + int(patch_size)],
+                    "local_z": _round(z[index]),
+                    "asymmetry": None if np.isnan(asymmetry[index]) else _round(asymmetry[index]),
+                }
+            )
+        record("focal_anomalies", None if box is None else (x0, y0, x1, y1))
+        log.record_returned("focal_anomalies", [candidate["box"] for candidate in candidates])
+        return {"patch_size": int(patch_size), "candidates": candidates}
 
     return {
         "crop_stats": crop_stats,
@@ -579,6 +669,7 @@ def build_helpers(pixels: np.ndarray, frame: dict, record: Record) -> dict[str, 
         "threshold_regions": threshold_regions,
         "window": window,
         "intensity_profile": intensity_profile,
+        "focal_anomalies": focal_anomalies,
     }
 
 
@@ -616,7 +707,7 @@ def find_forbidden_construct(code: str) -> str | None:
     rebound = _bound_names(tree) & PROTECTED_NAMES
     if rebound:
         return (
-            f"the cell rebinds {', '.join(sorted(rebound))}: img and the helpers ({', '.join(HELPER_PARAMETERS)}) "
+            f"the cell rebinds {', '.join(sorted(rebound))}: img and the helpers ({', '.join(HELPER_NAMES)}) "
             "cannot be assigned, deleted or redefined"
         )
     for node in ast.walk(tree):
@@ -644,145 +735,6 @@ def find_forbidden_construct(code: str) -> str | None:
         ):
             return IMPORT_REFUSAL
     return None
-
-
-def _literal(node: ast.AST) -> int | float | None:
-    """The value of a numeric literal, optionally signed or combined with +, -, *, / and // on literals; None
-    otherwise."""
-    if isinstance(node, ast.Constant):
-        value = node.value
-        return value if isinstance(value, int | float) and not isinstance(value, bool) else None
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub | ast.UAdd):
-        value = _literal(node.operand)
-        return None if value is None else (-value if isinstance(node.op, ast.USub) else value)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add | ast.Sub | ast.Mult | ast.Div | ast.FloorDiv):
-        left, right = _literal(node.left), _literal(node.right)
-        if left is None or right is None or (isinstance(node.op, ast.Div | ast.FloorDiv) and right == 0):
-            return None
-        operations = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b}
-        operations.update({ast.Div: lambda a, b: a / b, ast.FloorDiv: lambda a, b: a // b})
-        return operations[type(node.op)](left, right)
-    return None
-
-
-def _always_run_nodes(tree: ast.Module) -> list[ast.AST]:
-    nodes, stack = [], [tree]
-    while stack:
-        node = stack.pop()
-        nodes.append(node)
-        if isinstance(node, _ALWAYS_RUN) or (isinstance(node, ast.Compare) and len(node.ops) == 1):
-            stack.extend(ast.iter_child_nodes(node))
-    return nodes
-
-
-def _call_arguments(call: ast.Call, parameters: tuple[str, ...]) -> dict[str, ast.AST] | None:
-    if len(call.args) > len(parameters) or any(isinstance(a, ast.Starred) for a in call.args):
-        return None
-    arguments = dict(zip(parameters, call.args, strict=False))
-    for keyword in call.keywords:
-        if keyword.arg is None or keyword.arg not in parameters or keyword.arg in arguments:
-            return None
-        arguments[keyword.arg] = keyword.value
-    return arguments
-
-
-def _literal_box(nodes: list[ast.AST], shape: tuple[int, int]) -> tuple[int, int, int, int] | None:
-    values = [_literal(node) for node in nodes]
-    if len(values) != 4 or None in values:
-        return None
-    try:
-        return _require_box(tuple(values), shape)
-    except ValueError:
-        return None
-
-
-def _helper_regions(
-    call: ast.Call, frame: dict, shape: tuple[int, int]
-) -> tuple[list[tuple[str, tuple[int, int, int, int]]], bool]:
-    """A literal helper call's regions, and whether it is the whole-image ``symmetry_diff()``."""
-    tool = call.func.id
-    arguments = _call_arguments(call, HELPER_PARAMETERS[tool])
-    if arguments is None:
-        return [], False
-    corners = [arguments.get(name) for name in ("x1", "y1", "x2", "y2")]
-    if tool == "symmetry_diff" and not arguments:
-        return [], True
-    if tool in ("crop_stats", "symmetry_diff"):
-        box = _literal_box(corners, shape) if None not in corners else None
-        if box is None:
-            return [], False
-        if tool == "crop_stats":
-            return [(tool, box)], False
-        try:
-            return [(tool, box), (tool, mirror_box(box, frame, shape))], False
-        except ValueError:
-            return [], False
-    if tool == "intensity_profile":
-        ends = [_literal(node) for node in corners] if None not in corners else [None]
-        if None in ends:
-            return [], False
-        x1, y1, x2, y2 = ends
-        if not (0 <= x1 < shape[1] and 0 <= x2 < shape[1] and 0 <= y1 < shape[0] and 0 <= y2 < shape[0]):
-            return [], False
-        x1, y1, x2, y2 = (int(np.rint(v)) for v in ends)
-        return [(tool, (min(x1, x2), min(y1, y2), max(x1, x2) + 1, max(y1, y2) + 1))], False
-    box_node = arguments.get("box")
-    if not isinstance(box_node, ast.Tuple | ast.List):
-        return [], False
-    box = _literal_box(list(box_node.elts), shape)
-    return ([(tool, box)] if box is not None else []), False
-
-
-def _slice_region(node: ast.Subscript, shape: tuple[int, int]) -> tuple[int, int, int, int] | None:
-    """The region of ``img[...]`` whose bounds are integer literals or omitted."""
-    parts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-    if len(parts) > 2:
-        return None
-    key = []
-    for part in parts:
-        if isinstance(part, ast.Slice):
-            bounds = [None if b is None else _literal(b) for b in (part.lower, part.upper, part.step)]
-            given = [b for b, n in zip(bounds, (part.lower, part.upper, part.step), strict=True) if n is not None]
-            if not all(isinstance(b, int) for b in given) or bounds[2] == 0:
-                return None
-            key.append(slice(*bounds))
-        else:
-            index = _literal(part)
-            if not isinstance(index, int) or not -shape[len(key)] <= index < shape[len(key)]:
-                return None
-            key.append(index)
-    return region_of_key(tuple(key), shape)
-
-
-def credited_regions(code: str, frame: dict, shape: tuple[int, int]) -> StaticCredit:
-    """The regions credited to ``code`` from its source alone: ``img`` subscripts with literal bounds and helper calls
-    with literal region arguments, in statements that always run once the cell runs to its end. Computed bounds, loops,
-    comprehensions, branches, function bodies and calls through other names earn nothing, and so does every region of
-    a cell that rebinds ``img`` or a helper name."""
-    try:
-        tree = ast.parse(code)
-    except (SyntaxError, ValueError):
-        return StaticCredit((), False)
-    if _bound_names(tree) & PROTECTED_NAMES:
-        return StaticCredit((), False)
-    found: list[tuple[int, int, str, tuple[int, int, int, int]]] = []
-    bilateral = False
-    for node in _always_run_nodes(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in HELPER_PARAMETERS:
-            regions, whole = _helper_regions(node, frame, shape)
-            bilateral |= whole
-            found.extend((node.lineno, node.col_offset, tool, box) for tool, box in regions)
-        elif (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.ctx, ast.Load)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "img"
-        ):
-            region = _slice_region(node, shape)
-            if region is not None:
-                found.append((node.lineno, node.col_offset, "slice", region))
-    found.sort(key=lambda item: item[:2])
-    return StaticCredit(tuple((tool, box) for _, _, tool, box in found[:CREDITED_REGIONS_PER_CELL]), bilateral)
 
 
 class _Namespace:
@@ -816,15 +768,17 @@ def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     return numpy_allowlist()
 
 
-def build_namespace(pixels: np.ndarray, frame: dict, record: Record) -> dict:
+def build_namespace(pixels: np.ndarray, frame: dict, log: RegionLog) -> dict:
+    # Backed by bytes, so no view of the image (np.asarray(img), img.data) can be made writeable to feed the helpers.
+    pixels = np.frombuffer(np.ascontiguousarray(pixels, np.float32).tobytes(), np.float32).reshape(pixels.shape)
     allowed = {k: v for k, v in vars(builtins).items() if k not in FORBIDDEN_NAMES and not k.startswith("_")}
     allowed.update({"__import__": _guarded_import, "__name__": "cell"})
     return {
         "__builtins__": allowed,
         "__name__": "cell",
         "np": numpy_allowlist(),
-        "img": InspectedImage(pixels, record),
-        **build_helpers(pixels, frame, record),
+        "img": InspectedImage(pixels, log.record),
+        **build_helpers(pixels, frame, log),
     }
 
 
@@ -837,34 +791,37 @@ def describe_cell_error(exc: BaseException) -> str:
     return f"Error{where}: {''.join(traceback.format_exception_only(exc)).strip()}"
 
 
-def _box_json(box: tuple[int, int, int, int] | None) -> list[int] | None:
-    return None if box is None else [int(v) for v in box]
-
-
 def main() -> None:
-    """The sandbox program: stdin carries the nonce line, then the cell's source."""
+    """The sandbox program: stdin carries the nonce line, then the cell's source. The nonce and the log stay in this
+    frame and the log's ``record`` method, which the static guard keeps the cell from reaching (no frame, closure,
+    underscore or by-name attribute access); stdin is drained before the cell runs, and the process ends right after
+    the log is written, so nothing the cell left behind prints after it."""
     nonce, _, code = sys.stdin.read().partition("\n")
     frame = json.loads(Path(FRAME_FILE).read_text())
     height, width = frame["shape"]
     raw = np.frombuffer(base64.b64decode(Path(IMAGE_FILE).read_text()), np.uint8)
     pixels = (raw.reshape(height, width) / np.float32(255)).astype(np.float32)
-    pixels.flags.writeable = False
-    regions: list[dict] = []
-    namespace = build_namespace(pixels, frame, lambda tool, box: regions.append({"tool": tool, "box": box}))
+    log = RegionLog()
+    namespace = build_namespace(pixels, frame, log)
     refusal = find_forbidden_construct(code)
     ok = refusal is None
     if refusal is not None:
         sys.stdout.write(f"Error: {refusal}\n")
     else:
+        # Once the cell returns, no collection may run a finaliser it left (a generator's finally) inside the runner;
+        # ``namespace`` holds its objects to the end, so none is freed by reference count either.
         try:
             exec(compile(code, CELL_NAME, "exec"), namespace)
         except BaseException as exc:  # the cell's failure is what the model reads, never the runner's
+            gc.disable()
             ok = False
             sys.stdout.write(describe_cell_error(exc) + "\n")
-    log = {"ok": ok, "regions": [{"tool": r["tool"], "box": _box_json(r["box"])} for r in regions]}
-    sys.stdout.write(f"\n{nonce}\n{json.dumps(log)}\n")
-    if not ok:
-        sys.exit(CELL_FAILED_EXIT)
+        else:
+            gc.disable()
+    sys.stdout.write(f"\n{nonce}\n{log.to_json(ok)}\n")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0 if ok else CELL_FAILED_EXIT)
 
 
 def session_files(image: np.ndarray, frame: dict) -> dict[str, str]:
@@ -887,14 +844,47 @@ def cell_stdin(nonce: str, code: str) -> str:
     return f"{nonce}\n{code}"
 
 
-def parse_cell_output(stdout: str, nonce: str) -> CellOutcome | None:
-    """The cell's outcome from a run's stdout, or None when the run ended before printing its region log."""
+def _is_box(value: object, shape: tuple[int, int]) -> bool:
+    if not isinstance(value, list) or len(value) != 4 or not all(type(v) is int for v in value):
+        return False
+    x1, y1, x2, y2 = value
+    return 0 <= x1 < x2 <= shape[1] and 0 <= y1 < y2 <= shape[0]
+
+
+def _read_log(text: str, shape: tuple[int, int]) -> dict | None:
+    """The runner's log, or None unless it is exactly what :class:`RegionLog` writes for a ``shape`` image."""
+    try:
+        log = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(log, dict) or set(log) != {"ok", "regions", "box_reads", "bilateral_global", "returned"}:
+        return None
+    regions, box_reads = log["regions"], log["box_reads"]
+    if not (isinstance(log["ok"], bool) and isinstance(log["bilateral_global"], bool) and type(box_reads) is int):
+        return None
+    if not isinstance(regions, list) or len(regions) != min(box_reads, CREDITED_REGIONS_PER_CELL):
+        return None
+    returned = log["returned"]
+    if not isinstance(returned, list) or len(returned) > RETURNED_REGIONS_PER_CELL:
+        return None
+    for entries, named in ((regions, REGION_TOOLS), (returned, RETURNING_TOOLS)):
+        for entry in entries:
+            if not (isinstance(entry, list) and len(entry) == 2 and entry[0] in named and _is_box(entry[1], shape)):
+                return None
+    return log
+
+
+def parse_cell_output(stdout: str, nonce: str, shape: tuple[int, int]) -> CellOutcome | None:
+    """The cell's outcome from a run's stdout, or None when the run ended before printing its log or the text after
+    the last nonce line is not a well-formed log for a ``shape`` image."""
     head, separator, tail = stdout.rpartition(f"\n{nonce}\n")
     if not separator:
         return None
-    try:
-        log = json.loads(tail)
-    except json.JSONDecodeError:
+    log = _read_log(tail, shape)
+    if log is None:
         return None
-    regions = tuple((r["tool"], None if r["box"] is None else tuple(r["box"])) for r in log["regions"])
-    return CellOutcome(head.strip("\n") or NO_OUTPUT, bool(log["ok"]), regions)
+    regions = tuple((tool, tuple(box)) for tool, box in log["regions"])
+    returned = tuple((tool, tuple(box)) for tool, box in log["returned"])
+    return CellOutcome(
+        head.strip("\n") or NO_OUTPUT, log["ok"], regions, log["box_reads"], log["bilateral_global"], returned
+    )

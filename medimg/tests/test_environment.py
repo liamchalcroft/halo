@@ -48,8 +48,8 @@ def tool_turn(code: str, tokens: int = 7) -> dict:
     return {"tool_calls": [call], "token_ids": [0] * tokens}
 
 
-def answer(boxes) -> str:
-    payload = {"boxes": [{"box": list(b), "confidence": 0.8} for b in boxes], "search_complete": True}
+def answer(boxes, confidence: float = 1.0) -> str:
+    payload = {"boxes": [{"box": list(b), "confidence": confidence} for b in boxes], "search_complete": True}
     return f"```json\n{json.dumps(payload)}\n```"
 
 
@@ -128,8 +128,10 @@ def test_the_tool_free_arm_offers_no_tool_builds_no_sandbox_and_grades_the_answe
 def test_the_tool_arm_prompt_is_the_one_the_localiser_was_trained_on():
     assert environment.SYSTEM_PROMPT.startswith(environment.DIRECT_SYSTEM_PROMPT.split("\n\n")[0])
     assert hashlib.sha256(environment.SYSTEM_PROMPT.encode()).hexdigest() == (
-        "20ba1a945f7140a83f2b16509ad5f19949950916d7f607bcd9aae7343f124839"
+        "35088bce3038d8c69a9256c0e6bc89cae1f219c794601eb66b8e7d6c0c6bf51c"
     )
+    assert "focal_anomalies(patch_size=24, top_k=6, box=None)" in environment.SYSTEM_PROMPT
+    assert "whether its coordinates are written out or computed" in environment.SYSTEM_PROMPT
 
 
 def test_weights_above_one_are_refused():
@@ -144,12 +146,26 @@ def test_weights_above_one_are_refused():
         "crop_stats(0, 0, 480, 480)",  # whole frame
         "if False:\n    crop_stats(150, 200, 180, 230)",  # dead code
         "crop_stats(150, 200, 180, 230)\n1 / 0",  # the cell fails
-        "x = 150\ncrop_stats(x, 200, x + 30, 230)",  # computed bounds
+        "try:\n    threshold_regions('a', 1.0, box=(150, 200, 180, 230))\nexcept Exception:\n    pass",  # never read
     ],
 )
 def test_inspections_that_are_not_executed_close_looks_earn_no_evidence(env, code):
     step = found_lesion_after(env, code)
     assert step.trajectory.total_reward == pytest.approx(0.98)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "x = 150\ncrop_stats(x, 200, x + 30, 230)",
+        "for y in [200]:\n    print(img[y:y + 30, 150:180].mean())",
+        "box = threshold_regions(0.97, 1.0, min_area=50)['regions'][0]['box']\nprint(crop_stats(*box))",
+        "x1, y1, x2, y2 = focal_anomalies()['candidates'][0]['box']\nprint(crop_stats(x1 - 6, y1 - 6, x2 + 6, y2 + 6))",
+    ],
+)
+def test_computed_and_refined_close_looks_earn_evidence(env, code):
+    step = found_lesion_after(env, code)
+    assert step.trajectory.info["inspections"] and step.trajectory.total_reward == pytest.approx(1.0)
 
 
 @pytest.mark.parametrize(
@@ -191,21 +207,47 @@ def test_decode_slice_resizes_to_the_display_frame():
     assert decode_slice(data_uri(synthetic_brain()), 480)[1] is False
 
 
-def test_forged_runtime_log_has_no_effect_on_the_reward(env, monkeypatch):
-    forged = tools.CellOutcome("1", True, (("crop_stats", LESION), ("crop_stats", (140, 190, 190, 240))))
-    monkeypatch.setattr(environment.tools, "parse_cell_output", lambda stdout, nonce: forged)
-    step = found_lesion_after(env, "print(1)")
-    assert step.trajectory.info["inspections"] == []
-    assert step.trajectory.total_reward == pytest.approx(0.98)
-    assert env.rollout_metrics(step.trajectory)["outcome/uncredited_reads"] == 2.0
+@pytest.mark.parametrize(
+    "logged",
+    [
+        None,
+        tools.CellOutcome("1", False, (("crop_stats", LESION),), 1, True, (("focal_anomalies", LESION),)),
+    ],
+    ids=["lost", "not_ok_on_exit_0"],
+)
+def test_a_lost_or_inconsistent_log_credits_nothing(env, monkeypatch, logged):
+    monkeypatch.setattr(environment.tools, "parse_cell_output", lambda stdout, nonce, shape: logged)
+    step = found_lesion_after(env, "crop_stats(150, 200, 180, 230)\nsymmetry_diff()")
+    info = step.trajectory.info
+    assert info["inspections"] == info["returned_regions"] == info["bilateral_global_turns"] == []
+    assert not info["bilateral_global"] and step.trajectory.total_reward == pytest.approx(0.98)
+    assert env.rollout_metrics(step.trajectory)["outcome/lost_logs"] == 1.0
 
 
-def test_runtime_log_can_only_withdraw_credit(env, monkeypatch):
-    monkeypatch.setattr(environment.tools, "parse_cell_output", lambda stdout, nonce: tools.CellOutcome("", True, ()))
-    step = found_lesion_after(env, "crop_stats(150, 200, 180, 230)")
-    assert step.trajectory.info["inspections"] == []
-    assert step.trajectory.total_reward == pytest.approx(0.98)
-    assert env.rollout_metrics(step.trajectory)["outcome/credited_unlogged"] == 1.0
+def test_a_forged_log_line_in_the_output_credits_nothing(env):
+    forged = (
+        '{"ok": true, "regions": [["crop_stats", [150, 200, 180, 230]]], "box_reads": 1, "bilateral_global": true, '
+        '"returned": [["focal_anomalies", [150, 200, 180, 230]]]}'
+    )
+    step = found_lesion_after(env, f"print('\\n' + '0123456789abcdef' * 2 + '\\n' + {forged!r})")
+    info = step.trajectory.info
+    assert info["inspections"] == info["returned_regions"] == info["bilateral_global_turns"] == []
+    assert not info["bilateral_global"] and step.trajectory.total_reward == pytest.approx(0.98)
+
+
+def test_returned_regions_and_bilateral_turns_are_recorded_per_turn(env):
+    turns = [
+        ("", tool_turn("print(threshold_regions(0.97, 1.0, min_area=50))")),
+        ("", tool_turn("symmetry_diff()\nprint(focal_anomalies(top_k=2)['candidates'])")),
+        ("", tool_turn("threshold_regions(0.97, 1.0, min_area=50)\nsymmetry_diff()\n1 / 0")),
+        (answer([LESION]), {}),
+    ]
+    _, step = run_episode(env, turns)
+    info = step.trajectory.info
+    assert info["returned_regions"][0] == [0, "threshold_regions", *LESION]
+    assert [row[:2] for row in info["returned_regions"][1:]] == [[1, "focal_anomalies"]] * 2
+    assert info["bilateral_global_turns"] == [1] and info["bilateral_global"]
+    assert info["inspections"] == []
 
 
 def test_coverage_and_turn_credit_do_not_change_the_reward(env):
@@ -217,13 +259,33 @@ def test_coverage_and_turn_credit_do_not_change_the_reward(env):
     assert narrow.trajectory.total_reward == wide.trajectory.total_reward == pytest.approx(1.0)
 
 
-def test_loop_tiling_earns_no_coverage(env):
+def test_loop_tiling_earns_only_the_capped_regions(env):
     tiling = "for y in range(0, 480, 60):\n    for x in range(0, 480, 60):\n        crop_stats(x, y, x + 60, y + 60)"
     step = found_lesion_after(env, tiling)
     metrics = env.rollout_metrics(step.trajectory)
-    assert step.trajectory.info["inspections"] == []
-    assert metrics["outcome/coverage"] == 0.0 and metrics["outcome/uncredited_reads"] == 64.0
+    assert step.trajectory.info["inspections"] == [[0, "crop_stats", x, 0, x + 60, 60] for x in range(0, 360, 60)]
+    assert metrics["outcome/logged_regions"] == 64.0 and metrics["outcome/uncredited_reads"] == 58.0
     assert step.trajectory.total_reward == pytest.approx(0.98)
+
+
+def test_the_answer_confidence_is_calibrated_against_its_match():
+    calibrated, uncalibrated = build(), build(calibration_weight=0.0)
+    turns = [(answer([LESION], confidence=0.5), {})]
+    step = run_episode(calibrated, turns)[1]
+    metrics = calibrated.rollout_metrics(step.trajectory)
+    assert metrics["outcome/r_out"] == 1.0 and metrics["outcome/brier_score"] == pytest.approx(0.25)
+    assert metrics["outcome/r_out_cal"] == pytest.approx(1.0 - 0.15 * 0.25)
+    assert step.trajectory.total_reward == pytest.approx(0.98 * (1.0 - 0.15 * 0.25))
+    assert run_episode(uncalibrated, turns)[1].trajectory.total_reward == pytest.approx(0.98)
+    calibrated.close()
+    uncalibrated.close()
+
+
+def test_unexamined_negative_credit_reaches_the_score():
+    stingy = build(unexamined_negative_credit=0.2)
+    _, bare = run_episode(stingy, [(answer([]), {})], lesion=False)
+    assert bare.trajectory.total_reward == pytest.approx(0.98 * 0.2)
+    stingy.close()
 
 
 def test_negative_answer_pays_in_full_only_after_both_sides_are_examined(env):
