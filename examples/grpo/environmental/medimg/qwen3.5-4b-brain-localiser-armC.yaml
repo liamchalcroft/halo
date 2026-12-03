@@ -11,7 +11,7 @@
 #       --run-name armC-s1-qwen3.5-4b-brain-localiser --steps 100 --timeout 4h --overrides="--seed=1" --secrets WHITECIRCLE_API_KEY
 
 # --- Model ---
-model_name_or_path: /runs/sft/brainloc-sft-ws-merged-1-qwen3.5-4b/merged
+model_name_or_path: /runs/sft/brainloc-sft-ws-tf-merged-1b-qwen3.5-4b/merged
 attn_implementation: flash_attention_2
 chat_template: jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja
 force_chat_template: true
