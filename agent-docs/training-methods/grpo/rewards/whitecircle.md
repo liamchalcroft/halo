@@ -67,7 +67,8 @@ for a separate fault, so that one fault matches one item.
   assistant tool call becomes a `tool` event with its `arguments`, a tool output a `tool` event with its `output`.
   `view: digest` raises an error.
 - A conversation of more than 50 events (the API limit per request) is sent in consecutive requests of at most 50
-  events under the same session.
+  events under the same session. Events the API fails for its per-second limit are sent again under that session
+  before the next request ([Rate-limited events](#rate-limited-events)).
 - Requests go through the `whitecircle` SDK (installed in the training images via the `whitecircle` extra;
   `uv pip install -e '.[whitecircle]'` from a Halo checkout outside them) with headers
   `Authorization: Bearer $WHITECIRCLE_API_KEY` and `whitecircle-version: 2026-06-01`. Halo reads the key from
@@ -79,8 +80,8 @@ for a separate fault, so that one fault matches one item.
   text: the prompt turns, system prompt included, then the final answer or, with `full`, every turn with its tool-call
   arguments and tool outputs. Tool schemas, the reference answer and, on the environment arm, the turns' reasoning are
   not sent.
-- Each term sends its own request for each completion, plus one more for every further 50 events, and the request
-  names no policies: the API checks every policy that the environment's conditions select, and the term then reads its
+- Each term sends its own request for each completion, plus one more for every further 50 events and one for every
+  resend of rate-limited events, and the request names no policies: the API checks every policy that the environment's conditions select, and the term then reads its
   own. Three terms on one environment check each completion three times against the whole set.
 
 ## Options
@@ -94,6 +95,7 @@ for a separate fault, so that one fault matches one item.
 | `view` | `final` | `final` or `full` ([Request](#request)) |
 | `request_timeout` | `30` s | Per-phase HTTP timeout (`connect`, `read`, `write`, `pool`) of one attempt; the cap across retries is under [Failures](#failures) |
 | `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
+| `rate_limit_resends` | `8` | Number of resends of the events the API failed for its per-second limit ([Rate-limited events](#rate-limited-events)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |
 | `on_error` | `invalid` | Reward of a completion without a score ([Outages](README.md#outages)) |
 
@@ -107,13 +109,36 @@ reaches the server. Client errors such as `400`, `401` and `403` also fail immed
 
 Requests in flight reach `max_concurrency` × terms × scorers: one scorer per trainer rank on the online arm, one per
 Ray actor on the environment arm. Halo applies no request-rate limit of its own. A completion keeps its slot while it
-waits between attempts, and Halo caps each `POST /api/events` call across all retries at
-`request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). On the environment arm that time
-counts against `episode_timeout` ([Settlement](README.md#settlement)).
+waits between attempts and resends, and Halo caps each `POST /api/events` call across all retries at
+`D = request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). With `R` =
+`rate_limit_resends`, each request of up to 50 events takes at most `(R + 1) × D + Σ_{i<R} min(2^i, 8) + 0.2 × R` s
+(`9 × 182 + 48.6 ≈ 1687` s at the defaults), and a completion at most that per request it needs. On the environment
+arm that time counts against `episode_timeout` ([Settlement](README.md#settlement)).
+
+### Rate-limited events
+
+A promotional or competition project may send 5 events per second, counted in clock-aligned one-second windows with no
+burst, across every key, scorer and term of the project; every event of a request counts, so a request of more than 5
+events always has some over the limit. `POST /api/events` answers such a request with `200`: each event over the limit
+has status `failed` and the note `Rate limit exceeded. Please reduce request frequency.`, the rest are checked as
+usual. The SDK does not retry a `200`, so Halo resends those events alone, under the same session, and reads their new
+results:
+
+- Resend `i` (from 0) waits until the clock second `min(2^i, 8)` s ahead, plus up to 0.2 s of jitter, so the first
+  resend goes out in the next window.
+- After `rate_limit_resends` resends with events still rate-limited, the completion gets no score.
+- The API checks each event against the session's earlier events, in the order they were sent. Halo therefore sends
+  the next 50 events of a long conversation only once every earlier event is past the limit, and resends only a
+  rate-limited tail of a request: an event rate-limited ahead of one the API accepted would, sent again, be checked
+  against that later turn, so the completion gets no score instead. The API does not document whether a rate-limited
+  event joins the session's context; the resend assumes it does not.
+- An event failed for any other reason, the monthly quota included, is not resent.
+
+At 5 events per second, scoring a step takes at least its events ÷ 5 seconds whatever the concurrency.
 
 A completion gets no score when:
 
-- the retries are used up, or the API returns an error status;
+- the retries or the rate-limit resends are used up, or the API returns an error status;
 - an event of the completion has no verdict (a status other than `completed`, or no `flagged` field);
 - the API returns no policy verdict for any event of the completion. For an event that no condition assigns a
   policy to, the API returns `completed` and not flagged, with a `note`; Halo includes the note in the error;
@@ -131,6 +156,7 @@ policy to an assistant message, or a listed policy id that no condition assigns.
 | `whitecircle/<name>/flagged` | 1 when the completion counts as flagged ([Score](#score)), else 0 |
 | `whitecircle/<name>/<policy id>` | With `policies`: 1 when this policy's verdict on the completion is flagged, else 0 |
 | `whitecircle/<name>/confidence` | With `checklist`: the confidence ([Score](#score)) |
+| `whitecircle/<name>/rate_limit_resends` | Events of the completion sent again after a rate-limit failure ([Rate-limited events](#rate-limited-events)) |
 
 In environmental GRPO, Halo saves the names of the policies with a flagged verdict in the trajectory (`reward_details`).
 

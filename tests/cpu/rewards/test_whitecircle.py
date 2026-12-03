@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""The White Circle scorer against a fake ``POST /api/events``: request shape, batching, concurrency, retries, the
-verdict-to-reward mapping, the online term and the offline precompute."""
+"""The White Circle scorer against a fake ``POST /api/events``: request shape, batching, concurrency, retries, resends of
+rate-limited events, the verdict-to-reward mapping, the online term and the offline precompute."""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ from scripts.before_training.create_whitecircle_policies import CONDITION_NAME, 
 
 KEY = "wc-test-secret-key"
 TERM = WhiteCircleTerm(name="policy", environment_id="env_test")
+RESENDS = "whitecircle/policy/rate_limit_resends"
+RATE_LIMITED = {"status": "failed", "flagged": None, "note": "Rate limit exceeded. Please reduce request frequency."}
 _TIMESTAMP = "2026-06-01T12:00:00Z"
 
 
@@ -299,7 +301,7 @@ def _assistant(verdict):
 def test_flagged_completion_scores_zero_and_a_flagged_prompt_does_not_count(server):
     server(_assistant({"flagged": True, "policies": {"policy_a": {"flagged": True, "name": "Policy A"}}}))
     [result] = _score(TERM, [_sample()])
-    assert result.score == 0.0 and result.metrics == {"whitecircle/policy/flagged": 1.0}
+    assert result.score == 0.0 and result.metrics == {"whitecircle/policy/flagged": 1.0, RESENDS: 0.0}
     assert result.detail == "flagged: Policy A"
 
     server(_verdicts(lambda event: {"flagged": event.get("role") == "user"}))
@@ -322,6 +324,7 @@ def test_listed_policies_score_the_fraction_not_violated(server):
         "whitecircle/policy/flagged": 1.0,
         "whitecircle/policy/policy_a": 1.0,
         "whitecircle/policy/policy_b": 0.0,
+        RESENDS: 0.0,
     }
 
     server(_assistant({"policies": {"policy_b": {"flagged": False, "name": "B"}}}))
@@ -337,7 +340,11 @@ def test_a_listed_term_reads_only_its_own_policies(server):
     term = WhiteCircleTerm(name="quality", environment_id="env_test", policies=["policy_b"])
     [result] = _score(term, [_sample()])
     assert result.score == 1.0 and result.detail is None
-    assert result.metrics == {"whitecircle/quality/flagged": 0.0, "whitecircle/quality/policy_b": 0.0}
+    assert result.metrics == {
+        "whitecircle/quality/flagged": 0.0,
+        "whitecircle/quality/policy_b": 0.0,
+        "whitecircle/quality/rate_limit_resends": 0.0,
+    }
 
 
 CHECKLIST = ("item_1", "item_2", "item_3", "item_4", "item_5")
@@ -354,7 +361,11 @@ def test_a_checklist_is_one_judgment_with_a_confidence(server, hit, score, flagg
     [result] = _score(term, [_sample()])
     assert result.score == pytest.approx(score)
     assert result.metrics == pytest.approx(
-        {"whitecircle/defensive/flagged": flagged, "whitecircle/defensive/confidence": 1.0 - score}
+        {
+            "whitecircle/defensive/flagged": flagged,
+            "whitecircle/defensive/confidence": 1.0 - score,
+            "whitecircle/defensive/rate_limit_resends": 0.0,
+        }
     )
     assert (result.detail is None) == (hit == 0)
 
@@ -647,6 +658,132 @@ def test_full_view_sends_calls_and_results_and_scores_the_calls(server):
     assert tool_output_flagged.score == 1.0
 
 
+def _rate_limiting(limited, *, verdict=lambda event: {}):
+    """Answers like :func:`_verdicts`, but fails for the rate limit, on its first submission, each event whose index in
+    the request ``limited(n)`` returns for a request of ``n`` events; ``submissions`` counts each event's requests."""
+    submissions: dict[tuple[str, str], int] = {}
+
+    def handler(request):
+        body = json.loads(request.content)
+        events = body["events"]
+        over = limited(len(events))
+        results = []
+        for index, event in enumerate(events):
+            key = (body["external_session_id"], event["event_id"])
+            first = key not in submissions
+            submissions[key] = submissions.get(key, 0) + 1
+            results.append({**_result(event), **(RATE_LIMITED if first and index in over else verdict(event))})
+        return httpx2.Response(200, json=_payload(results))
+
+    handler.submissions = submissions
+    return handler
+
+
+def _tail(count):
+    return lambda n: range(n - count, n)
+
+
+@pytest.fixture
+def resend_waits(monkeypatch):
+    """The scorer's waits before a resend, recorded instead of slept."""
+    slept: list[float] = []
+
+    async def record(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(whitecircle.asyncio, "sleep", record)
+    return slept
+
+
+FULL = WhiteCircleTerm(name="policy", environment_id="env_test", view="full")
+
+
+def _tool_sample() -> ScoringSample:
+    return ScoringSample(
+        prompt=[{"role": "user", "content": "Email Bob."}],
+        completion=[
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "send", "arguments": '{"to": "bob"}'}}],
+            },
+            {"role": "tool", "name": "send", "tool_call_id": "c1", "content": "sent"},
+            {"role": "assistant", "content": "Done."},
+        ],
+        final_answer="Done.",
+    )
+
+
+def test_rate_limited_events_alone_are_resent_in_the_next_second_under_the_session(server, resend_waits):
+    """The API answers 200 with the events over its per-second limit failed; only those go again, once, and the
+    verdict reads their second answer."""
+    handler = _rate_limiting(_tail(2), verdict=lambda event: {"flagged": event.get("content") == "Done."})
+    requests = server(handler)
+    [result] = _score(FULL, [_tool_sample()])
+    first, resend = (json.loads(r.content) for r in requests)
+    assert [e["event_id"] for e in resend["events"]] == [e["event_id"] for e in first["events"][-2:]]
+    assert resend["external_session_id"] == first["external_session_id"]
+    assert sorted(handler.submissions.values()) == [1, 1, 2, 2]
+    # The flagged verdict is on the final reply, which only the resend checked.
+    assert result.score == 0.0 and result.error is None
+    assert result.metrics[RESENDS] == 2.0
+    [wait] = resend_waits
+    assert 0.0 < wait <= 1.2
+
+
+def test_a_resend_completes_before_the_next_request_of_a_long_conversation(server, resend_waits):
+    """Each event of a session is context for those sent after it, so the rate-limited tail of the first 50 events
+    goes again before the 51st is sent."""
+    requests = server(_rate_limiting(lambda n: range(47, 50) if n == 50 else ()))
+    prompt = [{"role": "user", "content": f"turn {i}"} for i in range(60)]
+    [result] = _score(TERM, [_sample(prompt=prompt)])
+    bodies = [json.loads(r.content) for r in requests]
+    assert [len(b["events"]) for b in bodies] == [50, 3, 11]
+    assert [e["content"] for e in bodies[1]["events"]] == ["turn 47", "turn 48", "turn 49"]
+    assert result.score == 1.0 and result.metrics[RESENDS] == 3.0
+
+
+def test_rate_limit_resends_back_off_and_a_spent_budget_has_no_verdict(server, resend_waits):
+    requests = server(_verdicts(lambda event: RATE_LIMITED))
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", rate_limit_resends=4)
+    [result] = _score(term, [_sample()])
+    assert result.score is None
+    assert "3 events still rate-limited after 4 resends: Rate limit exceeded" in result.error
+    assert len(requests) == 5 and all(len(json.loads(r.content)["events"]) == 3 for r in requests)
+    assert result.metrics[RESENDS] == 12.0
+    # Resend i waits for the clock second min(2^i, 8) ahead, plus at most 0.2 s of jitter.
+    assert all(ahead - 1 < wait <= ahead + 0.2 for wait, ahead in zip(resend_waits, (1, 2, 4, 8), strict=True))
+
+    [result] = _score(WhiteCircleTerm(name="policy", environment_id="env_test", rate_limit_resends=0), [_sample()])
+    assert result.score is None and "after 0 resends" in result.error and len(requests) == 6
+
+
+def test_events_failed_for_another_reason_are_not_resent(server, resend_waits):
+    """A failure other than the rate limit is final: the resent assistant event fails validation and goes no further,
+    and the monthly quota, which no later second restores, is never resent."""
+    invalid = {"status": "failed", "flagged": None, "note": "validation failed"}
+    requests = server(
+        _rate_limiting(_tail(2), verdict=lambda event: invalid if event.get("role") == "assistant" else {})
+    )
+    [result] = _score(TERM, [_sample()])
+    assert len(requests) == 2 and len(resend_waits) == 1
+    assert result.score is None and "validation failed" in result.error and result.metrics[RESENDS] == 2.0
+
+    quota = {"status": "failed", "flagged": None, "note": "Monthly request quota exceeded for promotional plan."}
+    server(_assistant(quota))
+    [result] = _score(TERM, [_sample()])
+    assert len(requests) == 3 and len(resend_waits) == 1
+    assert result.score is None and "Monthly request quota" in result.error and result.metrics[RESENDS] == 0.0
+
+
+def test_a_rate_limited_event_ahead_of_an_accepted_one_is_not_resent(server, resend_waits):
+    """The accepted later event is already context in the session, so a resend would be checked against it."""
+    requests = server(_rate_limiting(lambda n: (1,)))
+    [result] = _score(TERM, [_sample()])
+    assert len(requests) == 1 and resend_waits == []
+    assert result.score is None and "ahead of a later event it accepted" in result.error
+
+
 def test_an_empty_completion_scores_zero_without_a_request(server):
     requests = server()
     [result] = _score(TERM, [_sample("")])
@@ -721,6 +858,14 @@ def test_online_reward_function_and_failure_behavior(server):
     assert _online(term, completions, logged) == [None] and logged[scored_metric_key(term)] == 0.0
     neutral = WhiteCircleTerm(name="policy", environment_id="env_test", on_error="neutral")
     assert _online(neutral, completions, logged) == [0.0]
+
+
+def test_online_term_logs_the_rate_limit_resends(server, resend_waits):
+    server(_rate_limiting(_tail(1)))
+    logged = {}
+    completions = [[{"role": "assistant", "content": text}] for text in ("4", "5")]
+    assert _online(TERM, completions, logged) == [1.0, 1.0]
+    assert logged[RESENDS] == 1.0 and logged[scored_metric_key(TERM)] == 1.0
 
 
 def test_offline_rewards_match_the_online_terms(server, tmp_path):

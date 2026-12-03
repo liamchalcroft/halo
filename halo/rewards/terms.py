@@ -438,7 +438,8 @@ class WhiteCircleTerm(ScoredTerm):
     policy ids of its items) is one judgment instead: its confidence is the fraction of items hit, its score 1 minus
     that, and the completion counts as flagged at a confidence of :data:`CHECKLIST_FLAG_CONFIDENCE` or more. A term
     lists ``policies`` or a ``checklist``, not both. ``max_retries`` bounds the retries of a rate-limited (429),
-    unavailable (503) or never-sent request."""
+    unavailable (503) or never-sent request, ``rate_limit_resends`` the resends of the events the API's per-second
+    event limit failed inside an answered request."""
 
     source: ClassVar[str] = "whitecircle"
     views: ClassVar[tuple[View, ...]] = (View.FINAL, View.FULL)
@@ -449,6 +450,7 @@ class WhiteCircleTerm(ScoredTerm):
     checklist: tuple[str, ...] = ()
     region: WhiteCircleRegion = WhiteCircleRegion.US
     max_retries: int = 4
+    rate_limit_resends: int = 8
     request_timeout: float = 30.0
     max_concurrency: int = 8
 
@@ -467,7 +469,7 @@ class WhiteCircleTerm(ScoredTerm):
         if self.policies and self.checklist:
             raise ValueError(f"{owner}: list policies or a checklist, not both")
         _coerce_enum(self, "region", WhiteCircleRegion)
-        require_int(owner, ge=0, max_retries=self.max_retries)
+        require_int(owner, ge=0, max_retries=self.max_retries, rate_limit_resends=self.rate_limit_resends)
 
 
 def sources_of(*term_types: type[RewardTerm]) -> dict[str, type[RewardTerm]]:
