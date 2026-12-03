@@ -11,6 +11,7 @@ pytest.importorskip("halo.environments.environment_base", reason="needs the Halo
 if not sys.platform.startswith("linux"):
     pytest.skip("the local sandbox backends need Linux", allow_module_level=True)
 
+from medimg.env.host_lockdown import lock_host_for_cells
 from medimg.eval import eval_run, seed_pass
 
 CLEAN = {"env": ["PATH"], "environs": {}, "paths": {"/runs": "PermissionError"}, "socket": "PermissionError"}
@@ -47,6 +48,7 @@ def test_an_unconfined_cell_lists_what_its_user_can(tmp_path):
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="confined cells drop root's privileges")
 def test_a_confined_cell_reaches_no_root_only_directory_and_no_socket(tmp_path):
+    lock_host_for_cells()
     closed = tmp_path / "closed"
     closed.mkdir(mode=0o700)
     report = seed_pass.probe_cells("confined", [str(closed)])

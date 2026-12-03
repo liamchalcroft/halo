@@ -21,6 +21,7 @@ import subprocess
 import sys
 
 from medimg import credentials, hf_jobs
+from medimg.env.host_lockdown import lock_host_for_cells
 from medimg.eval import contract, eval_run
 
 logger = logging.getLogger(__name__)
@@ -115,7 +116,7 @@ def run_job() -> None:
                 if hf_jobs.volume_exists(str(seal)):
                     hf_jobs.fetch(str(seal))
         vllm_env.result()
-    hf_jobs.lock_host_for_cells()
+    lock_host_for_cells()
     env = {**credentials.without_credentials(os.environ), "HALO_EVAL_COMMIT": spec["commit"]}
     env.pop(hf_jobs.SPEC_ENV)
     logger.info("this process holds %s; the eval gets none of them", ", ".join(credentials.held(os.environ)))

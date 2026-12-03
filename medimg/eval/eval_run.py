@@ -7,9 +7,10 @@ Reproduce, as root in the Halo hopper image on one GPU host with the checkout at
     python -m medimg.eval.eval_run --model <hub id or dir> --eval-set <hub dataset id or dir> --run-id <id> \
         [--no-tools] [--sandbox confined|bubblewrap] [--out-root <dir>]
 
-``confined`` (the default) runs each session's cells as an unprivileged uid of their own; the eval set, the outputs
-and the caches must then be closed to other users (chmod 700 on their directories), which a probe cell checks before
-any episode. ``bubblewrap`` jails the cells where the host allows user namespaces. It restarts itself without any
+``confined`` (the default) runs each session's cells as an unprivileged uid of their own, on a host whose inputs,
+outputs, caches, checkout and world-writable directories are root's alone (medimg.env.host_lockdown, as the HF job
+does); ``bubblewrap`` jails the cells where the host allows user namespaces, the choice for most hosts. Before any
+episode a probe cell must reach no credential, the eval set, the outputs or the caches. It restarts itself without any
 credential in its environment and deletes the credential caches before reading an input, refuses to start while a
 credential, the gold boxes or the outputs are in reach of a cell, and refuses a run that differs from the contract
 unless --exploratory (outputs then labelled so). A brain_v3b test set needs --final, once per model. Under
