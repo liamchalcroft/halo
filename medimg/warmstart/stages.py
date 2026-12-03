@@ -16,7 +16,7 @@ from pathlib import Path
 
 import openai
 import yaml
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from medimg.env.environment import build_modal_image
 from medimg.warmstart import episodes, export, sampling, selection
@@ -45,18 +45,19 @@ MAX_REPORTED_FAILURES = 5
 IN_IMAGE_TESTS = (
     "medimg/tests/test_warmstart.py",
     "medimg/tests/test_warmstart_generate.py",
+    "medimg/tests/test_oracle.py",
     "medimg/tests/test_warmstart_isolation.py",
     "medimg/tests/test_environment.py",
     "medimg/tests/test_tools.py",
 )
 
 
-def _read_jsonl(path: Path) -> list[dict]:
+def read_jsonl(path: Path) -> list[dict]:
     with path.open() as f:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def _write_jsonl(path: Path, rows: list[dict]) -> None:
+def write_jsonl(path: Path, rows: list[dict]) -> None:
     with path.open("w") as f:
         f.writelines(json.dumps(row, default=float) + "\n" for row in rows)
 
@@ -68,10 +69,24 @@ def _read_plan(run_id: str) -> dict:
     return json.loads(path.read_text())
 
 
-def _training_rows() -> list[dict]:
-    """The student's GRPO rows joined to their manifest rows, which carry the strata fields."""
-    manifest = {SLICES + row["image"]: row for row in _read_jsonl(MANIFEST)}
-    return [manifest[row["image"]] | row for row in _read_jsonl(DATASET)]
+def training_rows() -> list[dict]:
+    """The student's GRPO rows joined to their manifest rows, which carry the strata fields. Raises when a row's
+    manifest split is not ``train``: dev and test patients must never reach a demonstration."""
+    manifest = {SLICES + row["image"]: row for row in read_jsonl(MANIFEST)}
+    rows = [manifest[row["image"]] | row for row in read_jsonl(DATASET)]
+    held_out = sorted({row["split"] for row in rows} - {"train"})
+    if held_out:
+        raise ValueError(f"{DATASET} holds {held_out} rows of {MANIFEST}; rebuild it from the train split only")
+    return rows
+
+
+def student_tokenizer(protocol: episodes.StudentProtocol) -> tuple[str, PreTrainedTokenizerBase]:
+    """The SFT base model's name and tokenizer, carrying the student's chat template: what a demonstration's turns are
+    measured with."""
+    student = yaml.safe_load((REPO / SFT_CONFIG).read_text())["model_name_or_path"]
+    tokenizer = AutoTokenizer.from_pretrained(student)
+    tokenizer.chat_template = (REPO / protocol.chat_template).read_text()
+    return student, tokenizer
 
 
 def _outcome(record: dict) -> str:
@@ -157,14 +172,14 @@ def generate(
     out.mkdir(parents=True, exist_ok=True)
     protocol = episodes.load_protocol(REPO / STUDENT_CONFIG)
     used = {entry["image"] for run in exclude_images_from for entry in _read_plan(run)["images"]}
-    pool = [row for row in _training_rows() if row["image"] not in used and sampling.in_strata(row, only_strata)]
+    pool = [row for row in training_rows() if row["image"] not in used and sampling.in_strata(row, only_strata)]
     if len(pool) < images:
         raise ValueError(f"only {len(pool)} training rows match {only_strata} outside {exclude_images_from}")
     share = lesion_free_share if lesion_free_share >= 0 else None
     sample = sampling.stratified_sample(pool, images, power=power, seed=seed, lesion_free_share=share)
     fetch_images([row["image"] for row in sample])
     raw_path = out / "raw.jsonl"
-    prior = _read_jsonl(raw_path) if raw_path.exists() else []
+    prior = read_jsonl(raw_path) if raw_path.exists() else []
     prior_spent = sum(record["cost_usd"] for record in prior)
     if prior:
         logger.info("resuming run %s: %d episodes on record, $%.2f spent", run_id, len(prior), prior_spent)
@@ -307,14 +322,12 @@ def select(
         min_outcome=min_outcome,
         negative_min_outcome=negative_min_outcome,
     )
-    student = yaml.safe_load((REPO / SFT_CONFIG).read_text())["model_name_or_path"]
-    tokenizer = AutoTokenizer.from_pretrained(student)
-    tokenizer.chat_template = (REPO / protocol.chat_template).read_text()
+    student, tokenizer = student_tokenizer(protocol)
     plans = {run: _read_plan(run) for run in run_ids}
     sampled = Counter()
     for plan in plans.values():
         sampled.update(plan["sampled"])
-    records = [record | {"run_id": run} for run in run_ids for record in _read_jsonl(OUT / run / "raw.jsonl")]
+    records = [record | {"run_id": run} for run in run_ids for record in read_jsonl(OUT / run / "raw.jsonl")]
     # Records written before the Token Factory backend are OpenAI ones, whose reasoning is a summary.
     kinds = {record.get("reasoning_kind", "summary") for record in records}
     if think != "empty" and kinds != {think}:
@@ -327,9 +340,9 @@ def select(
     accepted = [record for record, why in zip(records, reasons, strict=True) if not why]
     quota_kept = selection.apply_quotas(accepted, sampled, per_image_cap, stratum_cap_factor)
     kept = selection.cap_lesion_free(quota_kept, lesion_free_fraction)
-    _write_jsonl(out / "sft.jsonl", [export.sft_row(record, think) for record in kept])
-    _write_jsonl(out / "sft_meta.jsonl", [export.sft_meta(record, think) for record in kept])
-    _write_jsonl(
+    write_jsonl(out / "sft.jsonl", [export.sft_row(record, think) for record in kept])
+    write_jsonl(out / "sft_meta.jsonl", [export.sft_meta(record, think) for record in kept])
+    write_jsonl(
         out / "rejections.jsonl",
         [
             {

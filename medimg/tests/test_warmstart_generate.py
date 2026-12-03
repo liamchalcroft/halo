@@ -77,7 +77,7 @@ def test_a_resumed_run_counts_its_recorded_spend_against_the_cap(
     (run_dir / "raw.jsonl").write_text("".join(json.dumps(record) + "\n" for record in prior))
     models = SimpleNamespace(list=lambda: [SimpleNamespace(id="billed-1")])
     monkeypatch.setattr(stages, "OUT", tmp_path)
-    monkeypatch.setattr(stages, "_training_rows", lambda: rows)
+    monkeypatch.setattr(stages, "training_rows", lambda: rows)
     monkeypatch.setattr(stages, "build_modal_image", lambda: None)
     monkeypatch.setattr(stages.openai, "OpenAI", lambda **_: SimpleNamespace(models=models))
     monkeypatch.setitem(stages.CHAT_TEACHERS, "billed", BilledTeacher)
