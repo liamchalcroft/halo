@@ -146,6 +146,7 @@ def test_a_per_turn_row_carries_its_messages_candidates_and_a_missing_capture_is
         ),
         _carry_reasoning=False,
         _rows_over_cap=0,
+        _epistemic_gate_mode="off",
         _batch_errors=BatchBuildFence(),
         model=types.SimpleNamespace(config=types.SimpleNamespace(max_position_embeddings=131072)),
     )

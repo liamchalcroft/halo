@@ -70,4 +70,5 @@ TRL's `use_liger_kernel` is off, as on every online GRPO run ([Forced and refuse
 ## Related pages
 
 - [Online GRPO (RLVR)](../grpo/online.md) · [Self-Distillation](self-distillation.md) · [Distillation Overview](README.md)
+- [Epistemic OPD term](../async-grpo/objective.md#epistemic-opd-term): the same teacher pass on environmental GRPO's hinted turns, image rows included
 - [Configuration Reference](../../reference/configuration-reference.md#onlinegrposcriptarguments): the RLVR script arguments the `sdpg_*` fields extend

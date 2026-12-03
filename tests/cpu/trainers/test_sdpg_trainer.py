@@ -21,7 +21,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-import halo.trainers.distillation.sdpg as sdpg_module
+import halo.trainers.distillation.opd_term as opd_term
 import halo.trainers.grpo.logprob_scoring as logprob_scoring
 import halo.trainers.head_projection as head_projection
 from halo.configs.distillation import SDPGArguments, SelfDistillationLoss
@@ -522,9 +522,9 @@ def test_the_teacher_rows_reach_the_adapted_head_without_its_dropout():
 def test_a_batch_without_a_positive_advantage_projects_nothing(monkeypatch):
     """The gate drops every position, so the term projects none, and the step is the GRPO loss alone."""
     projections = []
-    divergence = sdpg_module.projected_divergence
+    divergence = opd_term.projected_divergence
     monkeypatch.setattr(
-        sdpg_module,
+        opd_term,
         "projected_divergence",
         lambda *args, **kwargs: projections.append(1) or divergence(*args, **kwargs),
     )
@@ -542,7 +542,7 @@ def test_the_teacher_side_projects_with_grad_disabled(monkeypatch):
     """The teacher's logits keep no graph, in the forward and in the backward's recompute, so its side holds no
     ``[chunk, V]`` activations for the backward."""
     modes = []
-    divergence = sdpg_module.projected_divergence
+    divergence = opd_term.projected_divergence
 
     def recording(loss_fn, student, student_rows, teacher, *args, **kwargs):
         def project(*rows):
@@ -551,7 +551,7 @@ def test_the_teacher_side_projects_with_grad_disabled(monkeypatch):
 
         return divergence(loss_fn, student, student_rows, project, *args, **kwargs)
 
-    monkeypatch.setattr(sdpg_module, "projected_divergence", recording)
+    monkeypatch.setattr(opd_term, "projected_divergence", recording)
     _sdpg_step(_tiny_qwen3(), _real_inputs(), chunked=True)
     assert len(modes) >= 2 and not any(modes), modes
 

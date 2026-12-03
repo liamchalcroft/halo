@@ -19,6 +19,7 @@ from halo.environments.episodes.episode_keys import EPISODE_INVALID_REASON_KEY, 
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.runtime.consensus import DeferredRankFailure, rank_max, reject_across_ranks
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.distillation.opd_term import TEACHER_PROMPT_ROWS
 from halo.trainers.grpo.environmental.rollout_metrics import group_solve_counts
 from halo.trainers.grpo.environmental.rollout_routing import RolloutRouting, RowsReplay
 from halo.trainers.grpo.environmental.trajectory_tokenize import TurnRow, single_trajectory_row
@@ -62,6 +63,13 @@ EMPTY_ROLLOUT_STEP_LIMIT = 2
 ZERO_GRADIENT_ROUND_KEY = "sampling/zero_gradient_round"
 # 1 on a round whose importance weights came from the loss forward, 0 on one a no-grad pass weighed.
 IS_WEIGHTS_FROM_LOSS_FORWARD_KEY = "sampling/is_weights_from_loss_forward"
+# Bool ``[rows]``: the row's turn carries an epistemic hint, so the OPD term distills it.
+EPISTEMIC_GATE_KEY = "epistemic_gate"
+# ``[rows, teacher_prompt + completion]`` M-RoPE token types of the teacher's ids, which the hint shifts.
+TEACHER_MM_TOKEN_TYPE_IDS_KEY = "teacher_mm_token_type_ids"
+# Scalar: the world's gated trained tokens in the round, the epistemic OPD term's normalizer.
+EPISTEMIC_GATED_TOKENS_KEY = "epistemic_gated_tokens"
+GATED_ROWS_FRAC_KEY = "epistemic/gated_rows_frac"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -146,6 +154,7 @@ def _row_on_device(row: TurnRow, device: torch.device) -> TurnRow:
         completion_ids=row.completion_ids.to(device),
         loss_mask=row.loss_mask.to(device=device, dtype=torch.bool),
         sampling_logps=None if row.sampling_logps is None else row.sampling_logps.to(device),
+        teacher_prompt_ids=None if row.teacher_prompt_ids is None else row.teacher_prompt_ids.to(device),
     )
 
 
@@ -204,6 +213,10 @@ class StepBatchMixin:
             rollout_results, turns_per_traj, num_dummy_rows, self.async_config.train_on_sampled_tokens
         )
         step = self._stack_rows(rows, device)
+        # Train mode only: the term trains, and an eval round scores the GRPO loss alone.
+        teacher = (
+            self._stack_teacher_rows(rows, step) if self._epistemic_gate_mode != "off" and mode == "train" else None
+        )
         rollout_routing = self._assemble_rollout_routing(rows, step, mode)
         # Config- and mode-gated, so every rank agrees the bin count or none does.
         plan = (
@@ -228,6 +241,12 @@ class StepBatchMixin:
         )
         if scores.kl_clamped is not None:
             self._world_metrics.fraction(KL_CLAMP_FRAC_KEY, *kl_clamp_counts(scores.kl_clamped, loss_mask))
+        if teacher is not None:
+            gated = loss_mask.bool() & teacher[EPISTEMIC_GATE_KEY].unsqueeze(1)
+            # COLLECTIVE, gated on the config and the mode like the GRPO normalizer beside it.
+            teacher[EPISTEMIC_GATED_TOKENS_KEY] = gathered_num_items(gated, self.accelerator.gather)
+            trained = loss_mask.bool().any(dim=1)
+            self._world_metrics.fraction(GATED_ROWS_FRAC_KEY, gated.any(dim=1).sum(), trained.sum())
         if mode == "train" and not scores.fused:
             local_advantages, traj_advantages = self._apply_token_mass_balance(
                 local_advantages, traj_advantages, loss_mask, scores.ratio, step.negative_only
@@ -269,6 +288,8 @@ class StepBatchMixin:
             result[ROUTING_ROWS_KEY] = torch.arange(len(rollout_routing), device=device)
         if step.vision is not None:
             result.update(step.vision)
+        if teacher is not None:
+            result.update(teacher)
         return result if plan is None else self._lay_out_packed_round(result, plan)
 
     def _rows_for_step(
@@ -387,6 +408,26 @@ class StepBatchMixin:
             vision["pixel_values"] = torch.cat([row.pixel_values for row in imaged]).to(device)
             vision["image_grid_thw"] = torch.cat([row.image_grid_thw for row in imaged]).to(device)
         return vision
+
+    def _stack_teacher_rows(self, rows: list[TurnRow], step: StepRows) -> dict[str, torch.Tensor]:
+        """The epistemic OPD teacher's inputs by row: its hinted prompt (the row's own where it carries no hint, which
+        the gate leaves out), left-padded as the student's, the gate, and on an image run the M-RoPE token types of the
+        teacher's ids, whose image runs are the student's at positions the hint does not move."""
+        prompts = [row.prompt_ids if row.teacher_prompt_ids is None else row.teacher_prompt_ids for row in rows]
+        ids = pad(prompts, padding_value=self.pad_token_id, padding_side="left")
+        ids_key, mask_key = TEACHER_PROMPT_ROWS
+        teacher = {
+            ids_key: ids,
+            mask_key: pad(
+                [torch.ones_like(prompt, dtype=torch.bool) for prompt in prompts], padding_value=0, padding_side="left"
+            ),
+            EPISTEMIC_GATE_KEY: torch.tensor([row.teacher_prompt_ids is not None for row in rows], device=ids.device),
+        }
+        if self._vision_processor is not None:
+            teacher[TEACHER_MM_TOKEN_TYPE_IDS_KEY] = (
+                torch.cat([ids, step.completion_ids], dim=1) == self._vision_processor.image_token_id
+            ).long()
+        return teacher
 
     def _score_step(
         self,

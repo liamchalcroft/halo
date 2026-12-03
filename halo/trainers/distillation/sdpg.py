@@ -11,19 +11,16 @@ from halo.data.collators.self_distill import format_field_names, hint_literal_by
 from halo.log import warn_once
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.trainers.distillation.divergences import pooled_token_mean, projected_divergence, token_divergence
-from halo.trainers.distillation.opd_term import OPDTermMixin, privileged_teacher_pass
-from halo.trainers.grpo.logprob_scoring import FULL_LOGITS_BYTES_PER_LOGIT, CompletionTerm, rows_forward_densely
+from halo.trainers.distillation.divergences import pooled_token_mean
+from halo.trainers.distillation.opd_term import TEACHER_PROMPT_ROWS, OPDTermMixin
+from halo.trainers.grpo.logprob_scoring import FULL_LOGITS_BYTES_PER_LOGIT
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 from halo.trainers.grpo.rounds.rank_balance import PROMPT_ROWS
-from halo.trainers.head_projection import HeadProjector
 from halo.trainers.loop.evaluation import split_rows_head
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.metrics.token_metrics import effective_loss_mask
 
 logger = logging.getLogger(__name__)
-
-TEACHER_PROMPT_ROWS = ("teacher_prompt_ids", "teacher_prompt_mask")
 
 
 def positive_advantage_gate(
@@ -170,22 +167,9 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
             effective_loss_mask(inputs).float(), inputs["advantages"], self.opd_positive_advantage_only
         )
         prefix = (inputs["teacher_prompt_ids"], inputs["teacher_prompt_mask"])
-        completion = (inputs["completion_ids"], inputs["completion_mask"])
-        teacher_hidden = None
-        if self._use_chunked_grpo_logprobs:
-            unwrapped = self.accelerator.unwrap_model(model)
-            # Resolved before privileged_teacher_pass switches model to eval, matching the student's mode-based bound.
-            dense = rows_forward_densely(unwrapped, self._scoring_batch_size())
-            with privileged_teacher_pass(model):
-                teacher_hidden = self._chunked_forward_redirection(
-                    model, unwrapped, self._teacher_hidden_states, unwrapped, *prefix, *completion, dense
-                )
-        # The GRPO loss forward hands the student's completion rows to the term, so the student runs forward and
-        # backward once.
-        term = CompletionTerm(gate, functools.partial(self._opd_scores, teacher_hidden))
-        with self._scoring_with_completion_term(term):
-            loss = super()._compute_loss(model, inputs)
-        opd_per_token = self._opd_token_divergence(model, prefix, completion, term)
+        loss, opd_per_token = self._loss_with_opd_term(
+            model, inputs, gate, prefix, {}, functools.partial(super()._compute_loss, model, inputs)
+        )
 
         # Rows padding an eval split's final round repeat its first rows, so the OPD mean reads the split's own.
         real_rows = self.eval_split_rows(gate.size(0))
@@ -197,74 +181,3 @@ class DistributedSDPGTrainer(OPDTermMixin, StoredMetricsMixin, DistributedOnline
         if model.training:
             opd = opd / self.current_gradient_accumulation_steps
         return loss + beta * opd
-
-    def _opd_token_divergence(self, model, prefix, completion, term: CompletionTerm) -> torch.Tensor:
-        """``[B, C]`` divergence of the student from the teacher: the chunked scorer's values, or the full-logits
-        scorer's student logits against the teacher's."""
-        completion_ids = completion[0]
-        parts = term.per_token or term.logits
-        if sum(part.size(0) for part in parts) != completion_ids.size(0) or any(
-            part.size(1) != completion_ids.size(1) for part in parts
-        ):
-            raise RuntimeError(
-                f"The OPD term reads the student's completion rows off the GRPO loss forward, which handed back "
-                f"{[tuple(part.shape[:2]) for part in parts]} for a {tuple(completion_ids.shape)} completion batch: "
-                f"TRL's _compute_loss no longer scores the policy through _get_per_token_logps_and_entropies, or an "
-                f"override forwards around it. Keep the loss forward on that scorer, or set sdpg_beta_base: 0 to drop "
-                f"the term."
-            )
-        if term.per_token:
-            return torch.cat(term.per_token)
-        with privileged_teacher_pass(model):
-            teacher_logits = self._completion_logits(model, *prefix, *completion)
-        rows = [part.size(0) for part in term.logits]
-        return torch.cat(
-            [
-                token_divergence(self.sdpg_loss_fn, student, teacher, self.sdpg.sdpg_temperature)
-                for student, teacher in zip(term.logits, teacher_logits.split(rows), strict=True)
-            ]
-        )
-
-    def _opd_scores(
-        self,
-        teacher_hidden: torch.Tensor,
-        head: HeadProjector,
-        student: list[torch.Tensor],
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        """The divergence at ``positions`` of the ``[B, C]`` window, both sides projected through the head the GRPO
-        sweep gathered: the student's with a gradient, from the head inputs its log-probs read, the teacher's without
-        one and without the adapters' dropout, as its eval-mode pass runs."""
-        teacher = head.head_inputs(teacher_hidden.flatten(0, 1).index_select(0, positions), dropout=False)
-        return projected_divergence(
-            self.sdpg_loss_fn,
-            head.project,
-            student,
-            head.project,
-            teacher,
-            self.sdpg.sdpg_temperature,
-            vocab=head.width,
-        )
-
-    def _teacher_hidden_states(
-        self, unwrapped_model, prefix_ids, prefix_mask, completion_ids, completion_mask, dense: bool
-    ):
-        """``[B, C, H]`` at the positions predicting the completion, run inside the redirected forward where FSDP2 has
-        gathered the root parameters. The head is applied inside the GRPO loss forward, at the positions the gate
-        keeps. Under ``dense``, each row trims its pads and forwards alone, matching the student's dense scorer."""
-        input_ids = torch.cat([prefix_ids, completion_ids], dim=1)
-        attention_mask = torch.cat([prefix_mask, completion_mask], dim=1)
-        completion_width = completion_ids.size(1)
-        if not dense:
-            return self._backbone_hidden_state(unwrapped_model, input_ids, attention_mask, completion_width)
-        return self._dense_completion_hidden_state(unwrapped_model, input_ids, attention_mask, completion_width)
-
-    def _completion_logits(self, model, prefix_ids, prefix_mask, completion_ids, completion_mask):
-        """``[B, C, V]``. Where the forward takes ``logits_to_keep`` the prompt's rows are never built. The prefixes
-        differ in length; aligning on the sequence end pairs these rows with the loss forward's."""
-        keep = completion_ids.size(1) + 1
-        input_ids = torch.cat([prefix_ids, completion_ids], dim=1)
-        attention_mask = torch.cat([prefix_mask, completion_mask], dim=1)
-        trim = {"logits_to_keep": keep} if "logits_to_keep" in self.model_kwarg_keys else {}
-        logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **trim).logits
-        return logits[:, -keep:-1, :]

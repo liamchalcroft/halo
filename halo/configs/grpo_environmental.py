@@ -5,16 +5,18 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from datetime import timedelta
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, get_args
 
 from halo.config_validation import (
     ValidatedConfig,
     differs_from_default,
     present,
+    reject_non_default_args,
     require_finite,
     require_int,
     require_text,
 )
+from halo.configs.distillation import SelfDistillationLoss
 from halo.configs.grpo import (
     AdvantageShapingArguments,
     ChunkedLogprobsArguments,
@@ -42,6 +44,13 @@ from halo.weight_sync.group_layout import SyncTopologySetting, validate_sync_top
 logger = logging.getLogger(__name__)
 
 _ROLLOUT_SERVER_KEYS = frozenset({"url", "group_port", "group_host", "node"})
+# The ``trajectory.info`` key an environment writes its OPD hints under: per gate mode, one entry per assistant turn in
+# order, the privileged hint the teacher reads before that turn or None where the turn is not distilled.
+EPISTEMIC_HINTS_KEY = "epistemic_hints"
+
+# Which hint list of ``EPISTEMIC_HINTS_KEY`` the OPD teacher reads; "off" builds no teacher.
+EpistemicGateMode = Literal["off", "evidence", "all_turns"]
+BetaDecayShape = Literal["linear", "cosine"]
 
 
 @dataclass(frozen=True)
@@ -213,6 +222,65 @@ class ReasoningCostArguments(ValidatedConfig):
 
 
 @dataclass
+class EpistemicSDPGArguments(ValidatedConfig):
+    """The epistemically-gated OPD term of environmental GRPO: each assistant turn the environment hints (its
+    ``epistemic_hints`` for the mode) is distilled toward the same policy reading that hint, beside the GRPO loss."""
+
+    epistemic_gate_mode: EpistemicGateMode = field(
+        default="off",
+        metadata={
+            "help": "Which per-turn hints of the environment's trajectory.info['epistemic_hints'] the no-grad teacher "
+            "reads: 'evidence' (hints the environment grounds in what earlier turns' tools returned), 'all_turns' "
+            "(every turn past the first, the clairvoyant control) or 'off' (no term). "
+            "See agent-docs/training-methods/async-grpo/objective.md#epistemic-opd-term."
+        },
+    )
+    sdpg_beta_base: float = field(
+        default=0.5,
+        metadata={"help": "Base coefficient of the OPD term (finite, >= 0; 0 computes and logs it without training)."},
+    )
+    sdpg_beta_decay_fraction: float = field(
+        default=0.2,
+        metadata={"help": "Final fraction of max_steps over which beta decays from sdpg_beta_base to 0, in [0, 1]."},
+    )
+    sdpg_beta_decay_shape: BetaDecayShape = field(
+        default="cosine", metadata={"help": "Shape of the beta decay: 'cosine' or 'linear'."}
+    )
+    sdpg_loss: SelfDistillationLoss = field(
+        default="reverse_kl",
+        metadata={
+            "help": "Divergence of the student from the hinted teacher over the full vocabulary: 'reverse_kl', "
+            "'forward_kl', 'unnormalized_kl' or 'jensen_shannon'."
+        },
+    )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        if self.epistemic_gate_mode not in get_args(EpistemicGateMode):
+            raise ValueError(
+                f"epistemic_gate_mode must be one of {get_args(EpistemicGateMode)}, got {self.epistemic_gate_mode!r}"
+            )
+        if self.sdpg_beta_decay_shape not in get_args(BetaDecayShape):
+            raise ValueError(
+                f"sdpg_beta_decay_shape must be one of {get_args(BetaDecayShape)}, got {self.sdpg_beta_decay_shape!r}"
+            )
+        if self.sdpg_loss not in get_args(SelfDistillationLoss):
+            raise ValueError(f"sdpg_loss must be one of {get_args(SelfDistillationLoss)}, got {self.sdpg_loss!r}")
+        require_finite(owner, ge=0, sdpg_beta_base=self.sdpg_beta_base)
+        require_finite(owner, ge=0, le=1, sdpg_beta_decay_fraction=self.sdpg_beta_decay_fraction)
+        if self.epistemic_gate_mode == "off":
+            reject_non_default_args(
+                "The epistemic OPD term under epistemic_gate_mode: off",
+                self,
+                "sdpg_beta_base",
+                "sdpg_beta_decay_fraction",
+                "sdpg_beta_decay_shape",
+                "sdpg_loss",
+            )
+
+
+@dataclass
 class AsyncRolloutConfig(
     RolloutSamplingArguments,
     RolloutBudgetArguments,
@@ -225,6 +293,7 @@ class AsyncRolloutConfig(
     PhaseTimerArguments,
     RolloutWeightPrecisionArguments,
     ScoreCenteringArguments,
+    EpistemicSDPGArguments,
 ):
     """The async GRPO trainer's rollout side: Ray workers, rollout-server connections, weight sync, prefetch and
     timeouts, over the sampling, budget, IS-correction and reasoning-cost bundles."""

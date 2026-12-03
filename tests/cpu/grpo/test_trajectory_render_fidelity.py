@@ -119,9 +119,11 @@ def _stub(tok):
     stub._masked_trajectory_tensors = types.MethodType(Trainer._masked_trajectory_tensors, stub)
     stub._invalidate_unrenderable_episode = types.MethodType(Trainer._invalidate_unrenderable_episode, stub)
     stub._render_messages_to_ids = types.MethodType(Trainer._render_messages_to_ids, stub)
+    stub._render_conversation_text = types.MethodType(Trainer._render_conversation_text, stub)
     stub._context_limit = types.MethodType(Trainer._context_limit, stub)
     stub._tokenize_trajectory = types.MethodType(Trainer._tokenize_trajectory, stub)
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
+    stub._epistemic_gate_mode = "off"
     for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
     return stub

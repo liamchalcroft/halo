@@ -180,8 +180,10 @@ def _make_trainer_stub(tok):
     # gpt-oss ships model_max_length as the unset sentinel, so _context_limit falls back to the config.
     stub.model = types.SimpleNamespace(config=types.SimpleNamespace(max_position_embeddings=131072))
     stub._render_messages_to_ids = types.MethodType(Trainer._render_messages_to_ids, stub)
+    stub._render_conversation_text = types.MethodType(Trainer._render_conversation_text, stub)
     stub._context_limit = types.MethodType(Trainer._context_limit, stub)
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
+    stub._epistemic_gate_mode = "off"
     for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
     return stub
@@ -218,6 +220,7 @@ def test_per_turn_prompt_uses_engine_ids_verbatim():
     stub._render_messages_to_ids = _no_render
     stub._context_limit = types.MethodType(Trainer._context_limit, stub)
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
+    stub._epistemic_gate_mode = "off"
     for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
 
@@ -312,6 +315,7 @@ def test_prompt_render_includes_tool_schema():
         processing_class=tok, _tokenizer=tok, _tools_schema=tools, _rollout_routing_replay=False
     )
     stub._render_messages_to_ids = types.MethodType(Trainer._render_messages_to_ids, stub)
+    stub._render_conversation_text = types.MethodType(Trainer._render_conversation_text, stub)
 
     traj = Trajectory()
     traj.add_message(Message.user("add two numbers"))
@@ -394,6 +398,7 @@ def _turns_stub():
     stub._context_limit = lambda: 10**9
     stub._tokenize_trajectory = lambda result: (torch.tensor([0]),) * 3
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
+    stub._epistemic_gate_mode = "off"
     for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
     return stub
@@ -468,6 +473,7 @@ def _render_stub(render):
     stub._invalidate_unrenderable_episode = types.MethodType(Trainer._invalidate_unrenderable_episode, stub)
     stub._tokenize_trajectory = types.MethodType(Trainer._tokenize_trajectory, stub)
     stub._tokenize_trajectory_turns = types.MethodType(Trainer._tokenize_trajectory_turns, stub)
+    stub._epistemic_gate_mode = "off"
     for name in ("_template_kwargs", "_admit_row", "_sampled_turn_row"):
         setattr(stub, name, types.MethodType(getattr(Trainer, name), stub))
     return stub
@@ -481,6 +487,7 @@ def _qwen36_render_stub():
     stub.processing_class = stub._tokenizer = tok
     stub._tools_schema = None
     stub._render_messages_to_ids = types.MethodType(Trainer._render_messages_to_ids, stub)
+    stub._render_conversation_text = types.MethodType(Trainer._render_conversation_text, stub)
     return stub
 
 

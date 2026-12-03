@@ -67,6 +67,7 @@ def _host():
         ),
         _carry_reasoning=False,
         _rows_over_cap=0,
+        _epistemic_gate_mode="off",
         _warned_once=set(),
         _is_correction=False,
         _tokenizer=types.SimpleNamespace(model_max_length=4096),

@@ -1,12 +1,15 @@
 """Async environmental GRPO trainer: multi-turn rollouts from Ray actors over vLLM or SGLang, weights synced
-back over NCCL. No CP (``logits_to_keep`` and global log-prob sums)."""
+back over NCCL, with the epistemically-gated OPD term on the turns the environment hints. No CP (``logits_to_keep`` and
+global log-prob sums)."""
 
+import functools
 from typing import Any
 
 import torch
 from trl import GRPOTrainer
 from trl.extras.profiling import profiling_context
 
+from halo.configs.distillation import SDPGArguments
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.data.vlm_render import encode_grid_image
 from halo.diagnostics.phase_timers import Phase
@@ -15,11 +18,14 @@ from halo.environments.episodes.episode_keys import TASK_IMAGES_KEY
 from halo.environments.episodes.messages import task_prompt
 from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort, stable_reasoning_effort
 from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, resolve_rollout_stop_token_ids
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.introspection.module_tree import media_module_names
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
+from halo.trainers.distillation.divergences import pooled_token_mean
+from halo.trainers.distillation.opd_term import TEACHER_PROMPT_ROWS, OPDTermMixin, beta_warmup_decay
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
 from halo.trainers.grpo.environmental.async_rollouts import AsyncRolloutMixin
@@ -47,7 +53,13 @@ from halo.trainers.grpo.environmental.reasoning import ReasoningBudgetMixin, rea
 from halo.trainers.grpo.environmental.rollout_metrics import RolloutMetricsMixin
 from halo.trainers.grpo.environmental.routing_replay import RoutingReplayMixin
 from halo.trainers.grpo.environmental.row_order import LengthOrderedRowsMixin
-from halo.trainers.grpo.environmental.step_batch import BatchBuildFence, StepBatchMixin
+from halo.trainers.grpo.environmental.step_batch import (
+    EPISTEMIC_GATE_KEY,
+    EPISTEMIC_GATED_TOKENS_KEY,
+    TEACHER_MM_TOKEN_TYPE_IDS_KEY,
+    BatchBuildFence,
+    StepBatchMixin,
+)
 from halo.trainers.grpo.environmental.tool_call_watch import ToolCallParserWatch, build_tool_call_watch
 from halo.trainers.grpo.environmental.trajectory_tokenize import TrajectoryTokenizeMixin
 from halo.trainers.grpo.grpo_rules import (
@@ -55,12 +67,22 @@ from halo.trainers.grpo.grpo_rules import (
     reject_inert_std_floor,
     reject_unbalanceable_token_mass,
 )
-from halo.trainers.grpo.logprob_scoring import ChunkedGRPOLogprobsMixin, ProtectedTokenEntropyMixin
+from halo.trainers.grpo.logprob_scoring import (
+    FULL_LOGITS_BYTES_PER_LOGIT,
+    ChunkedGRPOLogprobsMixin,
+    ProtectedTokenEntropyMixin,
+    grid_image_rows,
+)
 from halo.trainers.grpo.on_policy import GenerationRoundMixin, OnPolicyGRPOInitMixin
 from halo.trainers.grpo.phase_timing import PhaseTimedMixin
 from halo.trainers.grpo.rollout.completions_logging import DecoupledCompletionsLogMixin, unbounded_completion_logs
 from halo.trainers.grpo.row_span_stash import RowSpanStashMixin
+from halo.trainers.metrics.token_metrics import effective_loss_mask
 from halo.trainers.metrics.world_metrics import WorldMetrics
+
+# The epistemic OPD term's mean divergence over the round's gated tokens, and its coefficient.
+EPISTEMIC_OPD_KL_KEY = "epistemic/opd_kl"
+EPISTEMIC_BETA_KEY = "epistemic/beta"
 
 
 def _resolve_environment_spec(environment_config, environment_cls, environment_kwargs) -> tuple[Any, dict]:
@@ -79,6 +101,34 @@ def _resolve_environment_spec(environment_config, environment_cls, environment_k
     )
 
 
+def reject_unsupported_epistemic_term(async_config: AsyncRolloutConfig, parallelism_config) -> None:
+    """The epistemic OPD term pairs each row's student logits with a teacher forward over the same row, one row per
+    backbone call of the plain layout, on a model no axis but data parallelism splits (verified on FSDP2 alone)."""
+    if async_config.epistemic_gate_mode == "off":
+        return
+    reasons = []
+    if not async_config.train_on_sampled_tokens:
+        reasons.append(
+            "train_on_sampled_tokens: false (the hints are per assistant turn, which a whole-trajectory row "
+            "does not separate)"
+        )
+    if async_config.packed_microbatch_tokens is not None:
+        reasons.append("packed_microbatch_tokens (a packed slot pairs no teacher row with its student rows)")
+    axes = {
+        "expert_parallel_size": parallelism_config.ep_size,
+        "tensor_parallel_size": parallelism_config.tp_size,
+        "expert_tensor_parallel_size": parallelism_config.expert_tp_size,
+        "context_parallel_size": parallelism_config.cp_size,
+        "pipeline_parallel_size": parallelism_config.pp_size,
+    }
+    reasons += [f"{name}={size}" for name, size in axes.items() if size > 1]
+    if reasons:
+        raise ValueError(
+            f"epistemic_gate_mode={async_config.epistemic_gate_mode!r} (the epistemic OPD term) is not supported with: "
+            f"{'; '.join(reasons)}. Set epistemic_gate_mode: off, or train on plain FSDP2 data parallelism."
+        )
+
+
 def placeholder_reward_func(prompts, _completions, **_kwargs) -> list[float]:
     """``GRPOTrainer``'s required reward function; the environment's rewards go straight into the batch."""
     return [0.0] * len(prompts)
@@ -86,6 +136,7 @@ def placeholder_reward_func(prompts, _completions, **_kwargs) -> list[float]:
 
 class DistributedAsyncEnvironmentalGRPOTrainer(
     OnPolicyGRPOInitMixin,
+    OPDTermMixin,
     StepBatchMixin,
     PackedMicrobatchMixin,
     LengthOrderedRowsMixin,
@@ -123,10 +174,17 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     _replay_row_spans = False
     _tool_call_watch: ToolCallParserWatch | None = None
     _vision_processor = None
+    _epistemic_metrics: WorldMetrics | None = None
 
     def __init__(self, *args, **kwargs):
         self.async_config = kwargs.pop("async_config", None) or AsyncRolloutConfig()
         self._vision_processor = kwargs.pop("vision_processor", None)
+        self._epistemic_gate_mode = self.async_config.epistemic_gate_mode
+        if self._epistemic_gate_mode != "off":
+            self._adopt_opd_term(
+                SDPGArguments(sdpg_loss=self.async_config.sdpg_loss, sdpg_beta_base=self.async_config.sdpg_beta_base)
+            )
+            self._epistemic_metrics = WorldMetrics()
         self._SCORED_BATCHES_CARRY_IMAGES = self._vision_processor is not None
         self._use_chunked_grpo_logprobs = self.async_config.use_chunked_grpo_logprobs
         self._log_phase_times = self.async_config.log_phase_times
@@ -166,6 +224,7 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
                     for p in model.get_submodule(name).parameters()
                 ),
             )
+        reject_unsupported_epistemic_term(self.async_config, self.parallelism_config)
         reject_straddling_train_groups(
             self.args.per_device_train_batch_size, self.args.steps_per_generation, self.num_generations
         )
@@ -256,12 +315,17 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
             self._last_sync_attempt_step = self.state.global_step
             self._sync_weights_to_engine_fenced()
         if self._routing_injector is None:
-            return super().training_step(model, inputs, num_items_in_batch)
-        try:
-            return super().training_step(model, inputs, num_items_in_batch)
-        finally:
-            # Disarm only after backward (the reentrant-GC recompute reads the armed mask during it).
-            self._routing_injector.disarm()
+            loss = super().training_step(model, inputs, num_items_in_batch)
+        else:
+            try:
+                loss = super().training_step(model, inputs, num_items_in_batch)
+            finally:
+                # Disarm only after backward (the reentrant-GC recompute reads the armed mask during it).
+                self._routing_injector.disarm()
+        # COLLECTIVE on a round's last micro-step, which every rank reaches together.
+        if self._epistemic_metrics is not None and self._step % self.args.steps_per_generation == 0:
+            self._epistemic_metrics.flush(self._metrics["train"])
+        return loss
 
     def _generate_and_score_completions(
         self, inputs: list[dict[str, torch.Tensor | Any]]
@@ -390,6 +454,69 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         return super().compute_loss(
             model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
         )
+
+    def _compute_loss(self, model, inputs):
+        """A train micro-batch under ``epistemic_gate_mode`` adds ``beta(k)`` times the divergence of the student from
+        the same policy reading each row's hint, summed over the trained tokens of the rows the hint gates and divided
+        by the round's gated tokens; the teacher reads the student's pixels, with the token types of its own ids."""
+        if self._epistemic_gate_mode == "off" or not model.training:
+            return super()._compute_loss(model, inputs)
+        if EPISTEMIC_GATE_KEY not in inputs:
+            raise RuntimeError(
+                f"epistemic_gate_mode={self._epistemic_gate_mode!r} but the micro-batch carries no {EPISTEMIC_GATE_KEY}, "
+                f"so the step would train plain GRPO: an override of the batch build or its buffering dropped the "
+                f"teacher rows. Keep them, or set epistemic_gate_mode: off."
+            )
+        gate = effective_loss_mask(inputs).float() * inputs[EPISTEMIC_GATE_KEY].unsqueeze(1).float()
+        vision = {}
+        if self._vision_processor is not None:
+            # A micro-batch of imageless rows carries TRL's empty per-row pixel split, which no vision tower takes.
+            images = {key: inputs.get(key) for key in ("num_images", "pixel_values", "image_grid_thw")}
+            vision = grid_image_rows({k: v for k, v in images.items() if v is not None}, 0, gate.size(0))
+            vision.pop("num_images", None)
+            vision["mm_token_type_ids"] = inputs[TEACHER_MM_TOKEN_TYPE_IDS_KEY]
+        ids_key, mask_key = TEACHER_PROMPT_ROWS
+        loss, per_token = self._loss_with_opd_term(
+            model,
+            inputs,
+            gate,
+            (inputs[ids_key], inputs[mask_key]),
+            vision,
+            functools.partial(super()._compute_loss, model, inputs),
+        )
+        beta = self._opd_beta()
+        self._epistemic_metrics.mean(EPISTEMIC_OPD_KL_KEY, pooled_token_mean(per_token, gate), gate.sum())
+        self._metrics["train"][EPISTEMIC_BETA_KEY].append(beta)
+        # Every gated token of the round weighs alike, whatever its row's length or the gated share: the sum over the
+        # round's gated tokens, divided as TRL divides DAPO's (the gradient reduce averages over the ranks, and a round
+        # spanning several optimizer steps shares its count among them; 1 at aligned accumulation).
+        normalizer = (
+            inputs[EPISTEMIC_GATED_TOKENS_KEY]
+            / self.accelerator.num_processes
+            * self.current_gradient_accumulation_steps
+            / self.args.steps_per_generation
+        )
+        return loss + beta * (per_token * gate).sum() / normalizer
+
+    def _opd_beta(self) -> float:
+        """Constant at ``sdpg_beta_base``, then decaying to 0 over the last ``sdpg_beta_decay_fraction`` of the run."""
+        cfg = self.async_config
+        total = int(self.state.max_steps)
+        return beta_warmup_decay(
+            int(self.state.global_step),
+            total,
+            cfg.sdpg_beta_base,
+            0,
+            round(cfg.sdpg_beta_decay_fraction * total),
+            shape=cfg.sdpg_beta_decay_shape,
+        )
+
+    @property
+    def _full_logits_bytes_per_logit(self) -> int:
+        """GRPO's plane and, under the epistemic term, the teacher's in the run's precision."""
+        if self._epistemic_gate_mode == "off":
+            return FULL_LOGITS_BYTES_PER_LOGIT
+        return FULL_LOGITS_BYTES_PER_LOGIT + resolve_training_dtype(self.args).itemsize
 
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "eval" if not self.model.training else "train"

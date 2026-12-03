@@ -4,10 +4,11 @@ it, or under ``train_on_sampled_tokens`` one row per assistant turn over the eng
 import logging
 from collections.abc import Sequence
 from functools import cached_property
-from typing import NamedTuple
+from typing import NamedTuple, get_args
 
 import torch
 
+from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY, EpistemicGateMode
 from halo.data.chat_render import resolve_template_conversation
 from halo.data.vlm_render import decode_image
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
@@ -32,6 +33,10 @@ logger = logging.getLogger(__name__)
 # Untrainable turns (``Message.untrainable``) that became no negative-only row, over all of them.
 UNTRAINABLE_TURNS_ROWLESS_FRAC_KEY = "sampling/untrainable_turns_rowless_frac"
 SAMPLED_IDS_MISSING_WARNING = "sampled_ids_missing"
+# Per gate mode, the share of the step's assistant turns its environment hinted.
+HINTED_TURNS_FRAC_KEY = "epistemic/hinted_turns_frac/{mode}"
+# A user turn of this text, rendered with a generation prompt, shows what follows a last turn's content.
+_SPLICE_PROBE = "EPISTEMIC_SPLICE_PROBE"
 
 
 # Engine MoE routing for one turn: decoded mask + the prompt-token count it is aligned on.
@@ -41,7 +46,8 @@ TurnRouting = tuple[torch.Tensor, int | None]
 class TurnRow(NamedTuple):
     """One training row; ``negative_only`` tags an untrainable turn's row, kept in the loss only under a negative
     advantage so the turn takes the failure signal and is never rewarded. An image row carries its task images' pixels
-    and patch grid, whose placeholders its prompt ids hold."""
+    and patch grid, whose placeholders its prompt ids hold. A row the epistemic OPD term distills carries its prompt
+    with the environment's hint spliced in as ``teacher_prompt_ids``."""
 
     prompt_ids: torch.Tensor
     completion_ids: torch.Tensor
@@ -52,6 +58,7 @@ class TurnRow(NamedTuple):
     candidates: CandidateLogprobs | None = None
     pixel_values: torch.Tensor | None = None
     image_grid_thw: torch.Tensor | None = None
+    teacher_prompt_ids: torch.Tensor | None = None
 
 
 class TaskVision(NamedTuple):
@@ -100,6 +107,9 @@ def rollout_template_kwargs(rollout_kwargs: dict, reasoning_effort: str | None) 
 
 class TrajectoryTokenizeMixin:
     """A fatal row failure is recorded on the ``_batch_errors`` fence, never raised on one rank."""
+
+    # Set from the run's config at construction; declared so a trainer built without __init__ reads it off.
+    _epistemic_gate_mode: EpistemicGateMode = "off"
 
     @cached_property
     def _rollout_env(self):
@@ -165,12 +175,78 @@ class TrajectoryTokenizeMixin:
         self._world_metrics.fraction(
             UNTRAINABLE_TURNS_ROWLESS_FRAC_KEY, untrainable_turns - tagged_rows, untrainable_turns
         )
+        if self._epistemic_gate_mode != "off" and self.model.training:
+            self._record_hinted_turns(rollout_results)
         if self.async_config.max_train_row_tokens is not None:
             trainable_rows = sum(bool(row.loss_mask.any()) for rows in per_trajectory for row in rows)
             self._world_metrics.fraction(
                 "sampling/rows_over_cap_frac", self._rows_over_cap, self._rows_over_cap + trainable_rows
             )
         return per_trajectory
+
+    def _record_hinted_turns(self, rollout_results: list[RolloutResult]) -> None:
+        """Every gate mode's share of the assistant turns of the step's valid episodes that their environment hinted,
+        the active mode's and the others' alike, recorded on every rank."""
+        hinted = {mode: 0 for mode in get_args(EpistemicGateMode) if mode != "off"}
+        turns = 0
+        for result in rollout_results:
+            if not (result.counts_toward_baseline and result.trajectory):
+                continue
+            turns += sum(m.role == "assistant" for m in result.trajectory.messages)
+            hints = result.trajectory.info.get(EPISTEMIC_HINTS_KEY) or {}
+            for mode in hinted:
+                hinted[mode] += sum(hint is not None for hint in hints.get(mode) or ())
+        for mode, count in hinted.items():
+            self._world_metrics.fraction(HINTED_TURNS_FRAC_KEY.format(mode=mode), count, turns)
+
+    def _turn_hints(self, result: RolloutResult) -> list[str | None] | None:
+        """The active mode's hint per assistant turn on a train round, or ``None`` for an episode that trains none (an
+        eval round's included, which scores the GRPO loss alone). A valid episode
+        whose environment wrote no list of one hint per assistant turn is recorded on the fence: its turns would train
+        without the term the run asked for."""
+        mode = self._epistemic_gate_mode
+        if mode == "off" or not self.model.training or not result.trajectory:
+            return None
+        hints = (result.trajectory.info.get(EPISTEMIC_HINTS_KEY) or {}).get(mode)
+        turns = sum(m.role == "assistant" for m in result.trajectory.messages)
+        if hints is not None and len(hints) == turns:
+            return list(hints)
+        if result.counts_toward_baseline:
+            self._batch_errors.record(
+                f"epistemic_gate_mode={mode!r}, but an episode of {turns} assistant turns carries "
+                f"{'no' if hints is None else len(hints)} {EPISTEMIC_HINTS_KEY}[{mode!r}] entries: the environment "
+                f"must write one hint (or None) per assistant turn into trajectory.info. Use an environment that "
+                f"writes them, or set epistemic_gate_mode: off."
+            )
+        return None
+
+    @cached_property
+    def _generation_prompt_ids(self) -> list[int]:
+        """The ids the run's template renders after a last user or tool turn's content: that turn's close and the
+        assistant header a generation prompt opens (``<|im_end|>\\n<|im_start|>assistant\\n<think>\\n`` on Qwen3.5)."""
+        conversation = [{"role": "user", "content": _SPLICE_PROBE}]
+        text = self._render_conversation_text(conversation, True, dict(self.async_config.rollout_chat_template_kwargs))
+        return self._tokenizer(text[text.rindex(_SPLICE_PROBE) + len(_SPLICE_PROBE) :], add_special_tokens=False)[
+            "input_ids"
+        ]
+
+    def _hinted_prompt_ids(self, prompt_ids: torch.Tensor, hint: str) -> torch.Tensor | None:
+        """``prompt_ids`` with ``hint``, after a newline, spliced in at the end of the last user or tool turn's content,
+        ahead of that turn's close and the assistant header: the teacher reads it as part of the last observation, and
+        the image runs before it stay where the engine put them. A prompt that does not end on the template's generation
+        prompt is recorded on the fence and gets no hint."""
+        ids = prompt_ids.tolist()
+        suffix = self._generation_prompt_ids
+        if ids[-len(suffix) :] != suffix:
+            self._batch_errors.record(
+                f"The epistemic OPD hint goes ahead of the generation prompt the template renders ({suffix}), but a "
+                f"turn's engine prompt ends on {ids[-len(suffix) :]}: the server rendered another template than the "
+                f"trainer's chat_template, or rollout_chat_template_kwargs differ from the server's."
+            )
+            return None
+        cut = len(ids) - len(suffix)
+        hint_ids = self._tokenizer("\n" + hint, add_special_tokens=False)["input_ids"]
+        return torch.tensor([*ids[:cut], *hint_ids, *ids[cut:]], dtype=prompt_ids.dtype)
 
     def _tokenize_trajectory_turns(self, result: RolloutResult) -> list[TurnRow]:
         """Falls back to the re-tokenized row when ids are missing (drops the episode where the view rewrites earlier
@@ -214,8 +290,11 @@ class TrajectoryTokenizeMixin:
 
         template_kwargs = self._template_kwargs(traj)
         vision = None if self._vision_processor is None else self._task_vision(traj)
+        hints = None if self._epistemic_gate_mode == "off" else self._turn_hints(result)
         rows: list[TurnRow] = []
+        turn = -1
         for idx, m in enumerate(messages):
+            turn += m.role == "assistant"
             # A zero-token turn has nothing to train: its render would weight scaffolding the engine never emitted.
             if m.role != "assistant" or not m.token_ids:
                 continue
@@ -255,6 +334,8 @@ class TrajectoryTokenizeMixin:
                 "a template re-render drift",
             ):
                 row = self._sampled_turn_row(m, prompt_ids)
+                if hints is not None and hints[turn] is not None:
+                    row = row._replace(teacher_prompt_ids=self._hinted_prompt_ids(row.prompt_ids, hints[turn]))
                 rows.append(row if vision is None else self._with_task_vision(result, row, vision))
         return rows or single_trajectory_row(self._masked_trajectory_tensors())
 
@@ -373,7 +454,15 @@ class TrajectoryTokenizeMixin:
         """``include_thinking=False`` emits no reasoning, the probe for a template that hides prior-turn CoT. A stored
         call's wire-form arguments reach a template that renders the mapping parsed, as the engine hands them over."""
         conversation = [m.to_dict(include_thinking=include_thinking) for m in msgs]
-        text = self.processing_class.apply_chat_template(
+        text = self._render_conversation_text(conversation, add_generation_prompt, template_kwargs)
+        # _tokenizer, not processing_class: a VLM processor's __call__ takes images positionally.
+        return self._tokenizer(text, add_special_tokens=False)["input_ids"]
+
+    def _render_conversation_text(
+        self, conversation: list[dict], add_generation_prompt: bool, template_kwargs: dict
+    ) -> str:
+        """``conversation`` (message dicts) through the run's chat template, with the tool schema the engine renders."""
+        return self.processing_class.apply_chat_template(
             resolve_template_conversation(
                 self.processing_class, conversation, with_tools=self._tools_schema is not None
             ),
@@ -382,8 +471,6 @@ class TrajectoryTokenizeMixin:
             add_generation_prompt=add_generation_prompt,
             **template_kwargs,
         )
-        # _tokenizer, not processing_class: a VLM processor's __call__ takes images positionally.
-        return self._tokenizer(text, add_special_tokens=False)["input_ids"]
 
     @cached_property
     def _tools_schema(self) -> list[dict] | None:
