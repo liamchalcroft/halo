@@ -163,13 +163,14 @@ def usage_cost(usage: dict[str, int], price: Price) -> float:
 class SpendCap:
     """A thread-safe hard cap: a request reserves its worst-case cost before it is sent and settles to its billed cost
     after, so concurrent requests can never overshoot ``budget_usd``. A reservation that fits only once in-flight ones
-    settle waits for them; one that cannot fit beside what is already spent ends the run."""
+    settle waits for them; one that cannot fit beside what is already spent ends the run. ``spent_usd`` is what the run
+    spent before this process, so the cap holds across restarts."""
 
-    def __init__(self, budget_usd: float):
+    def __init__(self, budget_usd: float, spent_usd: float = 0.0):
         self.budget_usd = budget_usd
-        self.spent_usd = 0.0
+        self.spent_usd = spent_usd
         self.reserved_usd = 0.0
-        self.exhausted = False
+        self.exhausted = spent_usd >= budget_usd
         self._settled = threading.Condition()
 
     def reserve(self, usd: float) -> None:

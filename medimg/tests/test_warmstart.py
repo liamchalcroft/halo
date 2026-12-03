@@ -338,6 +338,15 @@ def test_spend_cap_waits_for_in_flight_requests_and_never_overshoots():
         cap.reserve(0.01)
 
 
+def test_spend_cap_counts_spend_carried_from_an_earlier_process():
+    SpendCap(12.0).reserve(0.6)
+    cap = SpendCap(12.0, spent_usd=11.5)
+    with pytest.raises(BudgetExhausted):
+        cap.reserve(0.6)
+    assert cap.exhausted and cap.spent_usd == pytest.approx(11.5)
+    assert not SpendCap(12.0, spent_usd=11.9).exhausted and SpendCap(12.0, spent_usd=12.0).exhausted
+
+
 def test_usage_cost_bills_uncached_input_at_the_cache_write_price():
     price = Price(input=8.0, cached_input=0.4, output=40.0, cache_write=10.0)
     usage = {"prompt_tokens": 1_000_000, "cached_tokens": 500_000, "completion_tokens": 100_000}

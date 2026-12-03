@@ -44,6 +44,7 @@ COMMIT_EVERY = 8
 MAX_REPORTED_FAILURES = 5
 IN_IMAGE_TESTS = (
     "medimg/tests/test_warmstart.py",
+    "medimg/tests/test_warmstart_generate.py",
     "medimg/tests/test_warmstart_isolation.py",
     "medimg/tests/test_environment.py",
     "medimg/tests/test_tools.py",
@@ -94,7 +95,7 @@ def _failure_summary(record: dict) -> dict:
     }
 
 
-def _build_teacher(backend: str, dry_run: bool, model: str, budget_usd: float, max_output_tokens: int, effort: str):
+def _build_teacher(backend: str, dry_run: bool, model: str, spend_cap: SpendCap, max_output_tokens: int, effort: str):
     if dry_run:
         return FakeTeacher()
     if backend in CHAT_TEACHERS:
@@ -103,12 +104,18 @@ def _build_teacher(backend: str, dry_run: bool, model: str, budget_usd: float, m
             base_url=chat.base_url, api_key=os.environ[chat.api_key_env], max_retries=0, timeout=600.0
         )
         chosen = resolve_model([m.id for m in client.models.list()], model or None, tuple(chat.models))
-        teacher = chat(client, chosen, SpendCap(budget_usd), max_output_tokens, effort or None)
+        teacher = chat(client, chosen, spend_cap, max_output_tokens, effort or None)
     else:
         client = openai.OpenAI(max_retries=0, timeout=600.0)
         chosen = resolve_model([m.id for m in client.models.list()], model or None)
-        teacher = OpenAITeacher(client, chosen, SpendCap(budget_usd), max_output_tokens, effort or None)
-    logger.info("teacher %s on %s, budget $%.2f", chosen, backend, budget_usd)
+        teacher = OpenAITeacher(client, chosen, spend_cap, max_output_tokens, effort or None)
+    logger.info(
+        "teacher %s on %s, budget $%.2f, $%.2f already spent by this run",
+        chosen,
+        backend,
+        spend_cap.budget_usd,
+        spend_cap.spent_usd,
+    )
     return teacher
 
 
@@ -138,9 +145,10 @@ def generate(
     from the training rows whose stratum matches ``only_strata`` (shell patterns; none: all) and whose image no run in
     ``exclude_images_from`` sampled, lesion-free rows at ``lesion_free_share`` of it (negative: their share of the
     pool). A teacher with fixed sampling (its model card's) runs every attempt at that temperature. ``fetch_images``
-    gets the sample's image paths before any episode starts. Stops starting episodes once the spend cap is reached. An
-    episode that fails is written with its reason and never ends the run. ``commit`` persists /runs every
-    ``COMMIT_EVERY`` episodes and at the end. Each thread keeps one sandbox for all the episodes it plays."""
+    gets the sample's image paths before any episode starts. Stops starting episodes once the spend cap, which counts
+    the cost raw.jsonl already records, is reached. An episode that fails is written with its reason and never ends the
+    run. ``commit`` persists /runs every ``COMMIT_EVERY`` episodes and at the end. Each thread keeps one sandbox for all
+    the episodes it plays. Returns the run's totals, with this invocation's share under ``this_invocation``."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     for name in ("medimg", __name__):
         logging.getLogger(name).setLevel(logging.INFO)
@@ -155,7 +163,13 @@ def generate(
     share = lesion_free_share if lesion_free_share >= 0 else None
     sample = sampling.stratified_sample(pool, images, power=power, seed=seed, lesion_free_share=share)
     fetch_images([row["image"] for row in sample])
-    teacher = _build_teacher(backend, dry_run, model, budget_usd, max_output_tokens, reasoning_effort)
+    raw_path = out / "raw.jsonl"
+    prior = _read_jsonl(raw_path) if raw_path.exists() else []
+    prior_spent = sum(record["cost_usd"] for record in prior)
+    if prior:
+        logger.info("resuming run %s: %d episodes on record, $%.2f spent", run_id, len(prior), prior_spent)
+    spend_cap = SpendCap(budget_usd, spent_usd=prior_spent)
+    teacher = _build_teacher(backend, dry_run, model, spend_cap, max_output_tokens, reasoning_effort)
     plan = {
         "model": teacher.model,
         "backend": teacher.backend,
@@ -180,8 +194,7 @@ def generate(
         "images": [{"image": row["image"], "stratum": sampling.stratum_of(row)} for row in sample],
     }
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")
-    raw_path = out / "raw.jsonl"
-    done = {(r["image"], r["attempt"]) for r in _read_jsonl(raw_path)} if raw_path.exists() else set()
+    done = {(r["image"], r["attempt"]) for r in prior}
     fixed_temperature = teacher.sampling.get("temperature")
     tasks = [
         (
@@ -198,10 +211,9 @@ def generate(
     ][: max_episodes or None]
     local, envs, envs_lock = threading.local(), [], threading.Lock()
     sandbox_image = build_modal_image()
-    spend_cap = getattr(teacher, "spend_cap", None)
 
     def run(row: dict, attempt: Attempt) -> dict | None:
-        if spend_cap is not None and spend_cap.exhausted:
+        if spend_cap.exhausted:
             return None
         try:
             if not hasattr(local, "env"):
@@ -217,7 +229,7 @@ def generate(
             record = episodes.episode_record(row, protocol, attempt, teacher, crash=crash)
         return record | {"stratum": sampling.stratum_of(row), "box_count": row["box_count"]}
 
-    written, outcomes, failures = 0, Counter(), []
+    written, outcomes, failures = 0, Counter(_outcome(record) for record in prior), []
     try:
         with ThreadPoolExecutor(concurrency) as pool, raw_path.open("a") as raw:
             for future in as_completed([pool.submit(run, row, attempt) for row, attempt in tasks]):
@@ -251,11 +263,16 @@ def generate(
     return {
         "model": teacher.model,
         "backend": teacher.backend,
-        "episodes_written": written,
-        "episodes_planned": len(tasks),
-        "spent_usd": round(spend_cap.spent_usd, 4) if spend_cap else 0.0,
-        "budget_exhausted": bool(spend_cap and spend_cap.exhausted),
+        "episodes_written": len(prior) + written,
+        "episodes_planned": images * attempts,
+        "spent_usd": round(spend_cap.spent_usd, 4),
+        "budget_exhausted": spend_cap.exhausted,
         "outcomes": dict(outcomes),
+        "this_invocation": {
+            "episodes_written": written,
+            "episodes_planned": len(tasks),
+            "spent_usd": round(spend_cap.spent_usd - prior_spent, 4),
+        },
         "params_not_sent": sorted(getattr(teacher, "dropped_params", ())),
         "failures": failures,
     }
