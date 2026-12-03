@@ -410,8 +410,12 @@ def main():
     )
     parallelism_config = context.parallelism_config
     if args.images_field:
+        # An adapter run freezes the whole base, the tower with it; the trainer checks the loaded model's tower.
         reject_unsupported_image_settings(
-            probe_env, async_config, parallelism_config, tower_frozen=args.freeze_vision_tower
+            probe_env,
+            async_config,
+            parallelism_config,
+            tower_frozen=args.freeze_vision_tower or model_config.use_peft,
         )
 
     # The family's verdict, before the datasets, the load and the server preflights it would pay for first.
