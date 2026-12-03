@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import sys
@@ -112,6 +113,23 @@ def test_outcome_only_arm_scores_the_outcome():
     _, step = run_episode(arm_a, [(answer([LESION]), {})])
     assert step.trajectory.total_reward == pytest.approx(1.0)
     arm_a.close()
+
+
+def test_the_tool_free_arm_offers_no_tool_builds_no_sandbox_and_grades_the_answer_alike():
+    config = EnvironmentConfig(environment_type="brain_localiser", max_turns=1, environment_kwargs={"tools": False})
+    direct = build_environment("brain_localiser", config.to_env_config())
+    assert direct.get_tools_schema() == [] and direct.sandbox is None
+    assert direct.system_prompt == environment.DIRECT_SYSTEM_PROMPT and "`python`" not in direct.system_prompt
+    _, step = run_episode(direct, [(answer([LESION]), {})])
+    assert step.done and step.trajectory.total_reward == pytest.approx(0.98)
+    direct.close()
+
+
+def test_the_tool_arm_prompt_is_the_one_the_localiser_was_trained_on():
+    assert environment.SYSTEM_PROMPT.startswith(environment.DIRECT_SYSTEM_PROMPT.split("\n\n")[0])
+    assert hashlib.sha256(environment.SYSTEM_PROMPT.encode()).hexdigest() == (
+        "20ba1a945f7140a83f2b16509ad5f19949950916d7f607bcd9aae7343f124839"
+    )
 
 
 def test_weights_above_one_are_refused():

@@ -32,21 +32,11 @@ from halo.environments.sandbox.factory import build_sandbox
 from halo.environments.sandbox.modal_sandbox import require_modal
 from halo.environments.sandbox.repl import format_sandbox_repl_output
 from halo.environments.tools.definitions import NativeTool, NativeToolRegistry, ToolCallRefused, ToolParameter
+from medimg.credentials import CREDENTIAL_ENV_VARS
 from medimg.env import rewards, tools
 
 logger = logging.getLogger(__name__)
 
-# Credentials whose presence forbids running model-written code without confinement, even when allowed by config.
-CREDENTIAL_ENV_VARS = (
-    "MODAL_TOKEN_ID",
-    "MODAL_TOKEN_SECRET",
-    "HF_TOKEN",
-    "HUGGING_FACE_HUB_TOKEN",
-    "OPENAI_API_KEY",
-    "WHITECIRCLE_API_KEY",
-    "WANDB_API_KEY",
-    "AWS_SECRET_ACCESS_KEY",
-)
 # What the cell library needs in a Modal sandbox, pinned to the versions of Halo's lock.
 SANDBOX_PACKAGES = ("numpy==2.4.6", "scipy==1.17.1")
 # A numpy/scipy cell on the 480 x 480 slice peaks at ~120 MiB RSS and runs in ~0.3 s at 0.25 cores (Modal's floor is
@@ -62,9 +52,16 @@ MODAL_CELL_SANDBOX = {
 
 LAST_TURN_NOTICE = "One turn left: reply now with your final JSON answer and no tool call."
 
-SYSTEM_PROMPT = f"""You are a neuroradiologist reading a single 2D brain MRI slice for focal lesions. The image is \
+_FRAME_PROMPT = f"""You are a neuroradiologist reading a single 2D brain MRI slice for focal lesions. The image is \
 {rewards.FRAME_SIZE} x {rewards.FRAME_SIZE} pixels; coordinates are pixels in that frame, origin at the top-left, x to \
-the right (columns), y down (rows).
+the right (columns), y down (rows)."""
+_ANSWER_PROMPT = f"""```json
+{{"boxes": [{{"box": [x1, y1, x2, y2], "confidence": 0.9}}], "search_complete": true}}
+```
+List each lesion as a tight box with a confidence in [0, 1], at most {rewards.MAX_ANSWER_BOXES} boxes; give an empty \
+list when the slice shows no lesion."""
+
+SYSTEM_PROMPT = f"""{_FRAME_PROMPT}
 
 The `python` tool runs a fresh Python process per call (nothing persists between calls) in which:
 - `img` is the slice as a {rewards.FRAME_SIZE} x {rewards.FRAME_SIZE} float array in [0, 1], indexed img[y, x].
@@ -88,11 +85,17 @@ keep searching after a first finding, since a slice may hold several lesions or 
 region you examined, and report a slice as normal only after examining both sides of the brain.
 
 When you are done, reply without a tool call and end with one JSON block:
-```json
-{{"boxes": [{{"box": [x1, y1, x2, y2], "confidence": 0.9}}], "search_complete": true}}
-```
-List each lesion as a tight box with a confidence in [0, 1], at most {rewards.MAX_ANSWER_BOXES} boxes; give an empty \
-list when the slice shows no lesion."""
+{_ANSWER_PROMPT}"""
+
+# The tool-free arm: the same frame, reading and answer, in one turn with no tool schema.
+DIRECT_SYSTEM_PROMPT = f"""{_FRAME_PROMPT}
+
+Read as a radiologist: take in the whole slice, look closely at suspicious areas, compare with the opposite side, and \
+keep searching after a first finding, since a slice may hold several lesions or none. Report a slice as normal only \
+after checking both sides of the brain.
+
+Answer in this one reply, and end it with one JSON block:
+{_ANSWER_PROMPT}"""
 
 
 def decode_slice(data_uri: str, size: int) -> tuple[np.ndarray, bool]:
@@ -145,7 +148,8 @@ def panel_frame(anatomy: rewards.Anatomy) -> dict:
 class BrainLocaliserEnvironment(NativeToolUseEnvironment):
     """Graded against the row's gold boxes (``gold_field``, NOVA's [x, y, w, h] pixels), which must be listed in the
     run's ``context_fields``. The objective is ``outcome_weight * O + evidence_weight * E``; ``evidence_weight: 0``
-    with ``outcome_weight: 1`` is the outcome-only arm."""
+    with ``outcome_weight: 1`` is the outcome-only arm. ``tools: false`` is the tool-free arm: no tool schema, no
+    sandbox, :data:`DIRECT_SYSTEM_PROMPT`, the answer graded alike."""
 
     DEFAULT_MAX_TURNS = 8
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
@@ -165,9 +169,10 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         sandbox_url: str | None = None,
         sandbox_options: dict | None = None,
         allow_unisolated_sandbox: bool = False,
+        tools: bool = True,
         **kwargs,
     ):
-        require_bool(type(self).__name__, allow_unisolated_sandbox=allow_unisolated_sandbox)
+        require_bool(type(self).__name__, allow_unisolated_sandbox=allow_unisolated_sandbox, tools=tools)
         require_finite(
             type(self).__name__,
             ge=0,
@@ -182,11 +187,15 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
                 "stay in [0, 1]. Lower either weight."
             )
         require_finite(type(self).__name__, gt=0, code_timeout=code_timeout)
-        self.sandbox = sandbox or build_sandbox(
-            backend=sandbox_backend, url=sandbox_url, **resolve_sandbox_options(sandbox_backend, sandbox_options)
-        )
-        self._owns_sandbox = sandbox is None
-        if not self.sandbox.isolated:
+        if not tools:
+            self.sandbox = None
+            self._owns_sandbox = False
+        else:
+            self.sandbox = sandbox or build_sandbox(
+                backend=sandbox_backend, url=sandbox_url, **resolve_sandbox_options(sandbox_backend, sandbox_options)
+            )
+            self._owns_sandbox = sandbox is None
+        if tools and not self.sandbox.isolated:
             if not allow_unisolated_sandbox:
                 raise ValueError(
                     f"{type(self).__name__} runs model-written code, and the {type(self.sandbox).__name__} backend "
@@ -207,15 +216,18 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
                 type(self).__name__,
                 type(self.sandbox).__name__,
             )
-        registry = NativeToolRegistry().register(
-            NativeTool(
-                name="python",
-                description="Run Python against the slice `img` and the inspection helpers; print what you need.",
-                parameters=[ToolParameter("code", "string", "Python source to run")],
-                handler=self._answer_cell,
+        registry = NativeToolRegistry()
+        if tools:
+            registry.register(
+                NativeTool(
+                    name="python",
+                    description="Run Python against the slice `img` and the inspection helpers; print what you need.",
+                    parameters=[ToolParameter("code", "string", "Python source to run")],
+                    handler=self._answer_cell,
+                )
             )
-        )
-        super().__init__(tool_registry=registry, system_prompt=system_prompt or SYSTEM_PROMPT, **kwargs)
+        default_prompt = SYSTEM_PROMPT if tools else DIRECT_SYSTEM_PROMPT
+        super().__init__(tool_registry=registry, system_prompt=system_prompt or default_prompt, **kwargs)
         self.gold_field = gold_field
         self.outcome_weight = outcome_weight
         self.evidence_weight = evidence_weight
