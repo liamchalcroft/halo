@@ -66,7 +66,9 @@ def _dockerfile_path() -> str:
     return str(path)
 
 
-image = (
+# Modal refuses a build step after a copy=False add_local_dir, so a launcher that adds layers adds them here and then
+# mounts the checkout with mount_checkout.
+base_image = (
     modal.Image.from_dockerfile(_dockerfile_path())
     .entrypoint([])
     .run_commands(TILELANG_INSTALL)
@@ -81,13 +83,20 @@ image = (
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         }
     )
-    .add_local_dir(
+)
+
+
+def mount_checkout(layers: modal.Image) -> modal.Image:
+    """``layers`` with this checkout at /workspace, added at container start; no build step may follow it."""
+    return layers.add_local_dir(
         HALO,
         "/workspace",
         copy=False,
         ignore=[".git", "**/__pycache__", "**/*.pyc", "agent-docs", "human-docs", "out*", "checkpoints", "wandb"],
     )
-)
+
+
+image = mount_checkout(base_image)
 
 app = modal.App("halo-env-grpo")
 hf_cache = modal.Volume.from_name("halo-spike-cache", create_if_missing=True)
