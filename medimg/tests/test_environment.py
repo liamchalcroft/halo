@@ -23,7 +23,7 @@ from halo.environments.episodes.episode_scoring import EpisodeScoringMixin
 from halo.environments.registry import build_environment
 from medimg.env import environment, epistemic, rewards, tools
 from medimg.env.causal_credit import answer_target, causal_turn_weights
-from medimg.env.environment import BrainLocaliserEnvironment, decode_slice
+from medimg.env.environment import BrainLocaliserEnvironment
 from medimg.tests.brains import synthetic_brain
 from medimg.tests.test_causal_credit import FakeServer
 
@@ -204,9 +204,9 @@ def test_a_row_without_gold_boxes_is_refused(env):
 
 
 def test_decode_slice_resizes_to_the_display_frame():
-    image, resized = decode_slice(data_uri(synthetic_brain(size=240)), 480)
+    image, resized = rewards.decode_slice(data_uri(synthetic_brain(size=240)), 480)
     assert image.shape == (480, 480) and image.dtype == np.uint8 and resized
-    assert decode_slice(data_uri(synthetic_brain()), 480)[1] is False
+    assert rewards.decode_slice(data_uri(synthetic_brain()), 480)[1] is False
 
 
 @pytest.mark.parametrize(

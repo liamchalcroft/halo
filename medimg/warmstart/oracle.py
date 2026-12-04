@@ -21,7 +21,6 @@ import numpy as np
 from halo.environments.registry import build_environment
 from medimg.credentials import is_credential
 from medimg.env import rewards, tools
-from medimg.env.environment import decode_slice, panel_frame
 from medimg.warmstart import episodes, export, sampling, selection, stages
 from medimg.warmstart.run_options import STUDENT_CONFIG
 from medimg.warmstart.teacher import Attempt, TeacherTurn, redact
@@ -619,14 +618,14 @@ def play_row(env: Any, protocol: episodes.StudentProtocol, row: dict, seed: int)
     """The raw record of the oracle's episode on ``row`` through ``env`` (the student's environment), as the teacher
     stage writes one, plus the stratum, the lesion count and the plan's style and tool turns."""
     path = row[protocol.images_field]
-    image, _ = decode_slice(episodes.image_data_uri(path), rewards.FRAME_SIZE)
+    image, _ = rewards.decode_slice(episodes.image_data_uri(path), rewards.FRAME_SIZE)
     anatomy = rewards.build_anatomy(image)
     pixels = (image / np.float32(255)).astype(np.float32)
     rng = episode_rng(seed, path)
     plan = plan_episode(
         row[protocol.gold_field],
         pixels,
-        panel_frame(anatomy),
+        rewards.panel_frame(anatomy),
         anatomy,
         rng,
         env.max_tool_calls_per_turn,

@@ -5,6 +5,8 @@ satisfaction of search, per-turn credit).
 Boxes are [x1, y1, x2, y2] pixel edges in the 480-pixel display frame: x right, y down, x2 and y2 exclusive.
 """
 
+import base64
+import io
 import json
 import math
 import re
@@ -12,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
+from PIL import Image
 from scipy import ndimage
 from scipy.optimize import linear_sum_assignment
 
@@ -386,6 +389,37 @@ def build_anatomy(image: np.ndarray) -> Anatomy:
             midline = Midline((midline.point[0] + x0, midline.point[1] + y0), midline.direction, midline.score)
         panels.append(Panel(bounds, midline, symmetric, fallback))
     return Anatomy(foreground, zones, tuple(names), tuple(sides), tuple(panels), hemispheres)
+
+
+def panel_frame(anatomy: Anatomy) -> dict:
+    """The panels and midlines the sandbox's ``symmetry_diff`` mirrors across."""
+    return {
+        "panels": [
+            {
+                "bounds": list(panel.bounds),
+                "midline": None
+                if panel.midline is None
+                else {
+                    "point": list(panel.midline.point),
+                    "direction": list(panel.midline.direction),
+                    "score": panel.midline.score,
+                },
+            }
+            for panel in anatomy.panels
+        ]
+    }
+
+
+def decode_slice(data_uri: str, size: int) -> tuple[np.ndarray, bool]:
+    """The grayscale uint8 slice of a PNG data URI at ``size`` x ``size``, and whether it had to be resized there."""
+    header, _, payload = data_uri.partition(",")
+    if not header.startswith("data:image/") or not header.endswith(";base64"):
+        raise ValueError(f"expected a base64 image data URI, got one starting {data_uri[:40]!r}")
+    image = Image.open(io.BytesIO(base64.b64decode(payload))).convert("L")
+    resized = image.size != (size, size)
+    if resized:
+        image = image.resize((size, size), Image.Resampling.BILINEAR)
+    return np.asarray(image, np.uint8), resized
 
 
 def rasterise(boxes: Sequence[Sequence[float]], shape: tuple[int, int]) -> np.ndarray:

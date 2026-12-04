@@ -6,8 +6,6 @@ each search turn's Delta_t on the rollout server (:mod:`medimg.env.causal_credit
 context, never in the sandbox, and the sandbox must confine its program unless the run opts out."""
 
 import asyncio
-import base64
-import io
 import logging
 import os
 import time
@@ -15,7 +13,6 @@ from typing import Any
 
 import aiohttp
 import numpy as np
-from PIL import Image
 
 from halo.config_validation import require_bool, require_finite
 from halo.configs.grpo_environmental import EPISTEMIC_HINTS_KEY, TURN_ADVANTAGE_WEIGHTS_KEY
@@ -116,18 +113,6 @@ Answer in this one reply, and end it with one JSON block:
 {_ANSWER_PROMPT}"""
 
 
-def decode_slice(data_uri: str, size: int) -> tuple[np.ndarray, bool]:
-    """The grayscale uint8 slice of a PNG data URI at ``size`` x ``size``, and whether it had to be resized there."""
-    header, _, payload = data_uri.partition(",")
-    if not header.startswith("data:image/") or not header.endswith(";base64"):
-        raise ValueError(f"expected a base64 image data URI, got one starting {data_uri[:40]!r}")
-    image = Image.open(io.BytesIO(base64.b64decode(payload))).convert("L")
-    resized = image.size != (size, size)
-    if resized:
-        image = image.resize((size, size), Image.Resampling.BILINEAR)
-    return np.asarray(image, np.uint8), resized
-
-
 def build_modal_image() -> Any:
     """Debian slim Python 3.12 with ``SANDBOX_PACKAGES``: the image the modal backend's default lacks numpy for."""
     return require_modal().Image.debian_slim(python_version="3.12").pip_install(*SANDBOX_PACKAGES)
@@ -154,25 +139,6 @@ def build_cell_sandbox(backend: str | None, url: str | None, options: dict | Non
             options["image"] = build_modal_image()
         options = {**MODAL_CELL_SANDBOX, **options}
     return build_sandbox(backend=backend, url=url, **options)
-
-
-def panel_frame(anatomy: rewards.Anatomy) -> dict:
-    """The panels and midlines the sandbox's ``symmetry_diff`` mirrors across."""
-    return {
-        "panels": [
-            {
-                "bounds": list(panel.bounds),
-                "midline": None
-                if panel.midline is None
-                else {
-                    "point": list(panel.midline.point),
-                    "direction": list(panel.midline.direction),
-                    "score": panel.midline.score,
-                },
-            }
-            for panel in anatomy.panels
-        ]
-    }
 
 
 class BrainLocaliserEnvironment(NativeToolUseEnvironment):
@@ -379,7 +345,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
                     f"{type(self).__name__} grades one slice per episode and got {len(images)} task images: run it "
                     "as an image run (images_field) with one image per row."
                 )
-            image, resized = decode_slice(images[0], rewards.FRAME_SIZE)
+            image, resized = rewards.decode_slice(images[0], rewards.FRAME_SIZE)
             self._slices[episode_id] = (image, rewards.build_anatomy(image), resized)
         return self._slices[episode_id]
 
@@ -388,7 +354,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         if episode_id not in self._sessions:
             image, anatomy, _ = self._slice_for(trajectory)
             session = self.sandbox.open_session()
-            for name, text in tools.session_files(image, panel_frame(anatomy)).items():
+            for name, text in tools.session_files(image, rewards.panel_frame(anatomy)).items():
                 session.write_file(name, text)
             self._sessions[episode_id] = session
         return self._sessions[episode_id]
