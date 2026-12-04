@@ -1,9 +1,9 @@
 """The localiser eval (medimg.eval.eval_run) on Modal, one GPU container per run, under the same contract checks as
-medimg.eval.hf_eval: modal_grpo's image and volume layout, the host locked as for training, the eval under an
-environment without credentials (the container holds none), staging on the container's disk and each run's regular
-files published to halo-runs:/eval/<run_id>, a final run's seal claimed there before its eval starts:
+medimg.eval.hf_eval and with the same boundary: the eval reads halo-runs and halo-brain-data read-only and writes only
+the container's own disk (its outputs, a final run's seal, staging, caches), and the launcher uploads what play
+publishes, the run's directory and the seal, never overwriting a file on the volume:
     modal run medimg/eval/modal_eval.py --eval-set /runs/eval-sets/brain_v3b-dev-300 \\
-        --run s2-tools /runs/<run>/merged tools --run s2-direct /runs/<run>/merged no_tools [--gpu H100]
+        --run s2-tools /runs/<run>/merged tools --run s2-direct /runs/<run>/merged no_tools [--gpu H200]
 """
 
 import argparse
@@ -19,42 +19,64 @@ from medimg.rl.modal_grpo import MOUNTS, image, runs
 logger = logging.getLogger(__name__)
 
 app = modal.App("halo-eval")
+VOLUMES = {f"{MOUNTS_ROOT}/runs": runs.read_only(), f"{MOUNTS_ROOT}/data": MOUNTS["data"]}
 
 with image.imports():
     import os
     import pathlib
+    import shutil
 
     from medimg import credentials
     from medimg.env.host_lockdown import expose_mount, lock_host_for_cells
+    from medimg.eval import eval_run
 
 
-@app.function(
-    image=image, volumes={f"{MOUNTS_ROOT}/{name}": volume for name, volume in MOUNTS.items()}, timeout=4 * 3600
-)
+def _upload(path: str) -> None:
+    """Put ``path`` (a file or directory under /runs on this container) at the same place on halo-runs; raises when
+    the volume already holds a file there."""
+    local = pathlib.Path(path)
+    remote = f"/{local.relative_to('/runs')}"
+    with runs.batch_upload() as batch:
+        if local.is_dir():
+            batch.put_directory(str(local), remote)
+        else:
+            batch.put_file(str(local), remote)
+
+
+@app.function(image=image, volumes=VOLUMES, timeout=4 * 3600)
 def evaluate(spec: dict, run: dict) -> int:
     """One run of ``spec`` on this container; returns the eval's exit code."""
     logging.basicConfig(level=logging.INFO, format="[launcher] %(asctime)s %(message)s", force=True)
-    for path in ("runs/scratch", "runs/eval", "cache/hf"):
-        pathlib.Path(MOUNTS_ROOT, path).mkdir(parents=True, exist_ok=True)
-    for name in MOUNTS:
+    for name in ("runs", "data"):
         expose_mount(f"{MOUNTS_ROOT}/{name}", f"/{name}")
-    # /runs is the container's own directory of links, so staging made in it stays off the volume.
-    pathlib.Path(hf_eval.STAGING).mkdir()
+    # The volume's own eval/ and scratch/ give way to directories on this container's disk.
+    for path in (eval_run.OUT_ROOT, os.environ["HALO_DATA_ROOT"]):
+        if os.path.islink(path):
+            os.unlink(path)
+        os.mkdir(path)
+    out_root = pathlib.Path(eval_run.OUT_ROOT)
+    if spec["final"]:
+        claimed = eval_run.seal_path(pathlib.Path(MOUNTS_ROOT, "runs", "eval"), run["model"])
+        if claimed.exists():
+            local = eval_run.seal_path(out_root, run["model"])
+            local.parent.mkdir(parents=True)
+            shutil.copyfile(claimed, local)
+    for path in (hf_eval.STAGING, os.environ["HF_HOME"]):
+        pathlib.Path(path).mkdir(parents=True)
     lock_host_for_cells()
     env = {**credentials.without_credentials(os.environ), "HALO_EVAL_COMMIT": spec["commit"]}
     logger.info("this process holds %s; the eval gets none of them", ", ".join(credentials.held(os.environ)))
-    try:
-        return hf_eval.play(spec, run, env, lambda _: None)
-    finally:
-        runs.commit()
+    return hf_eval.play(spec, run, env, _upload)
 
 
 @app.local_entrypoint()
 def main(*arglist: str) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     hf_eval.add_eval_arguments(parser)
-    parser.add_argument("--gpu", default="H100")
+    parser.add_argument("--gpu", default="H200")
     args = parser.parse_args(arglist)
+    if args.sandbox == "local":
+        raise SystemExit("--sandbox local runs cells as root beside the launcher's Modal identity: use confined")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     spec = hf_eval.build_spec(args)
     logger.info("spec: %s", json.dumps(spec))
