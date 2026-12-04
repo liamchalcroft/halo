@@ -159,6 +159,21 @@ def resample(cut: Slice, pixels: np.ndarray, frame: Frame) -> np.ndarray:
     return ndimage.map_coordinates(pixels.astype(np.float32), grid, order=1, cval=0.0)
 
 
+def brain_mask_slice(mask_path: Path, row: dict) -> np.ndarray:
+    """The brain mask volume at `mask_path`, on the voxel grid of the volume `row` was cut from, cut at the row's slice
+    and resampled into its frame: a hole-filled boolean OUTPUT_SIZE square aligned with the row's PNG."""
+    cut = get_slice(mask_path, None, row["slice_axis"], row["slice_index"])
+    frame = Frame(row["crop"]["top_mm"], row["crop"]["left_mm"], row["pixel_mm"])
+    return ndimage.binary_fill_holes(resample(cut, cut.image > 0, frame) >= 0.5)
+
+
+def save_brain_mask(mask_path: Path, row: dict, out_root: Path) -> None:
+    """Write :func:`brain_mask_slice` as a 0/255 PNG at the row's image path under `out_root`."""
+    path = out_root / row["image"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(brain_mask_slice(mask_path, row).astype(np.uint8) * 255).save(path)
+
+
 def box_xywh(cut: Slice, frame: Frame, box: Box) -> list[int]:
     x0 = max(0, math.floor((box.col_min * cut.col_spacing_mm - frame.left_mm) / frame.pixel_mm))
     y0 = max(0, math.floor((box.row_min * cut.row_spacing_mm - frame.top_mm) / frame.pixel_mm))

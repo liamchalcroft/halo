@@ -3,7 +3,8 @@
 From the repository root: `modal run medimg/data/build_brain.py --stage all` (or one of STAGES). Raw data
 lands in /raw (HD-BET-stripped IXI in /raw/ixi_stripped, ReMIND converted from DICOM in /raw/remind), the
 frozen splits and index in /brain, NOVA in /nova, and the slice set in /brain_v3b: a manifest balanced so that
-skull presence is independent of lesion presence, every extracted row left out of it, and both IXI variants.
+skull presence is independent of lesion presence, every extracted row left out of it, both IXI variants, and each
+IXI slice's HD-BET brain mask in its frame under /brain_v3b/brain_masks.
 /brain, /brain_v2 and /brain_v3 hold earlier slice sets, which this code no longer writes.
 """
 
@@ -28,7 +29,7 @@ BRAIN_DATASETS = ("isles22", "msd_brain", "mslesseg", "ixi", "soop", "arc", "rem
 NORMAL_DATASETS = ("ixi",)
 STRIPPED_DATASETS = ("isles22", "msd_brain", "mslesseg")
 DOWNLOADS = ("isles22", "msd_brain", "mslesseg", "ixi", "soop", "arc", "nova")
-STAGES = ("download", "prepare", "remind", "index", "strip", "slices", "usage")
+STAGES = ("download", "prepare", "remind", "index", "strip", "slices", "brain_masks", "usage")
 EXAMPLES = 12
 # Share of negatives within each skull group (stripped, unstripped), and the most lesion images one dataset
 # may contribute, as a share of all kept lesion images.
@@ -320,6 +321,31 @@ def build_slices() -> dict:
     return stats
 
 
+@app.function(**worker, timeout=1800, max_containers=40)
+def cut_brain_masks(rows: list[dict]) -> int:
+    for row in rows:
+        case = row["case_id"].removesuffix("_stripped")
+        mask = RAW / "ixi_stripped" / row["sequence"] / "masks" / f"{case}_bet.nii.gz"
+        lesion_slices.save_brain_mask(mask, row, SLICES / "brain_masks")
+    volume.commit()
+    return len(rows)
+
+
+@app.function(**worker, timeout=3600)
+def build_brain_masks() -> dict:
+    """The HD-BET mask of every IXI slice, stripped or not, cut into the slice's frame: the brain an unstripped slice
+    shows, which intensity alone cannot separate from orbits and scalp on inferior slices."""
+    by_case = defaultdict(list)
+    for name in ("ixi_stripped", "ixi_unstripped"):
+        with (SLICES / f"{name}.jsonl").open() as f:
+            for line in f:
+                row = json.loads(line)
+                by_case[row["case_id"]].append(row)
+    written = sum(cut_brain_masks.map(list(by_case.values())))
+    volume.reload()
+    return {"cases": len(by_case), "masks": written}
+
+
 def _trusted(row: dict) -> bool:
     """False for a lesion-free slice whose labels may miss lesions: any ReMIND one (the SEGs cover the tumour,
     not the FLAIR change around it) and a SOOP one from a subject without a chronic-lesion mask."""
@@ -387,5 +413,7 @@ def main(stage: str = "all", downloads: str = ",".join(DOWNLOADS)) -> None:
             )
     if stage in ("slices", "all"):
         logger.info(json.dumps(build_slices.remote(), indent=1))
+    if stage in ("brain_masks", "all"):
+        logger.info(json.dumps(build_brain_masks.remote(), indent=1))
     if stage in ("usage", "all"):
         logger.info(usage.remote())

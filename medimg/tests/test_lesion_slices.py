@@ -5,7 +5,15 @@ import nibabel as nib
 import numpy as np
 from PIL import Image
 
-from medimg.data.lesion_slices import CROP_MARGIN, OUTPUT_SIZE, choose_slices, extract_volume, lesion_groups, size_bin
+from medimg.data.lesion_slices import (
+    CROP_MARGIN,
+    OUTPUT_SIZE,
+    brain_mask_slice,
+    choose_slices,
+    extract_volume,
+    lesion_groups,
+    size_bin,
+)
 
 
 def _row(label_path):
@@ -51,6 +59,36 @@ def test_lesion_box_lands_where_the_lesion_is_in_the_foreground_crop(tmp_path):
     png = np.asarray(Image.open(tmp_path / "out" / lesion[0]["image"]))
     assert png.shape == (OUTPUT_SIZE, OUTPUT_SIZE) and png[y + h // 2, x + w // 2] == 255
     json.dumps(rows)
+
+
+def test_brain_mask_lands_on_the_brain_of_its_slice_and_leaves_the_eyes_out(tmp_path):
+    # 1 mm voxels; brain x 20..70, y 20..80 mm, two bright eyes in front of it at x 75..90 mm, outside the mask.
+    affine = np.diag([1.0, 1.0, 3.0, 1.0])
+    image = np.zeros((100, 100, 4), dtype=np.float32)
+    image[20:70, 20:80] = 100.0
+    image[75:90, 30:45] = image[75:90, 55:70] = 100.0
+    brain = np.zeros(image.shape, dtype=np.uint8)
+    brain[20:70, 20:80] = 1
+    label = np.zeros(image.shape, dtype=np.uint8)
+    label[40:50, 40:50, 2] = 1
+    for name, volume in (("img", image), ("brain", brain), ("lab", label)):
+        nib.save(nib.Nifti1Image(volume, affine), tmp_path / f"{name}.nii.gz")
+    (row,) = [r for r in extract_volume(tmp_path, _row("lab.nii.gz"), tmp_path / "out") if r["slice_index"] == 2]
+
+    mask = brain_mask_slice(tmp_path / "brain.nii.gz", row)
+
+    # Radiological display flips both axes: brain columns 30..80 mm, rows 20..80; eyes columns 10..25.
+    def pixel(mm, origin):
+        return int((mm - origin) / row["pixel_mm"])
+
+    top, left = row["crop"]["top_mm"], row["crop"]["left_mm"]
+    png = np.asarray(Image.open(tmp_path / "out" / row["image"]))
+    assert mask.shape == (OUTPUT_SIZE, OUTPUT_SIZE)
+    assert mask[pixel(21, top) : pixel(79, top), pixel(31, left) : pixel(79, left)].all()
+    for row_mm in (62, 37):
+        eye = pixel(row_mm, top), pixel(17, left)
+        assert png[eye] == 255 and not mask[eye]
+    assert abs(mask.sum() * row["pixel_mm"] ** 2 / (50 * 60) - 1) < 0.02
 
 
 def test_components_closer_than_the_gap_share_one_box_over_their_own_pixels():
