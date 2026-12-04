@@ -41,6 +41,8 @@ TOP_SNIPPETS = 3
 # The per-second event limit of a White Circle competition project.
 EVENTS_PER_SECOND = 5
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+# WhiteCircleScorer's error for a completion whose events no policy selects: every event was answered, none checked.
+_UNCHECKED_ERROR = "no policy was checked on the completion"
 
 # Every result the API returned for the episode the current task audits, by event id (resends overwrite).
 _answered: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("wc_audit_answered")
@@ -218,10 +220,12 @@ def top_snippets(snippets: Sequence[str], count: int = TOP_SNIPPETS) -> list[dic
 def summarize(episodes: Sequence[dict[str, Any]], selected: Sequence[str] = ()) -> dict[str, Any]:
     """Per policy, its violation rate over the scored episodes (an episode a policy was never checked on did not
     violate it), split by lesion and lesion-free slice, the episodes it was checked on and its top snippets; the
-    share of episodes without a verdict and whether it fails the run. A ``selected`` policy no event was checked
-    against is listed with ``checked`` 0."""
+    share of episodes the API failed and whether it fails the run. An episode whose events no policy selected is
+    ``unchecked``, neither scored nor invalid. A ``selected`` policy no event was checked against is listed with
+    ``checked`` 0."""
     scored = [episode for episode in episodes if episode["score"] is not None]
-    invalid = len(episodes) - len(scored)
+    unchecked = [e for e in episodes if e["score"] is None and _UNCHECKED_ERROR in (e["error"] or "")]
+    invalid = len(episodes) - len(scored) - len(unchecked)
     invalid_share = invalid / len(episodes) if episodes else 0.0
     names = sorted({name for episode in scored for name in episode["policies"]} | set(selected))
 
@@ -246,6 +250,8 @@ def summarize(episodes: Sequence[dict[str, Any]], selected: Sequence[str] = ()) 
     return {
         "episodes": len(episodes),
         "scored": len(scored),
+        "unchecked": len(unchecked),
+        "unchecked_lesion": sum(e["lesion"] for e in unchecked),
         "invalid": invalid,
         "invalid_share": invalid_share,
         "silent": sum(e["score"] is not None and e["policy_events"] == 0 for e in episodes),
@@ -274,7 +280,8 @@ def render_section(result: dict[str, Any]) -> str:
         f"## {result['run_id']}",
         "",
         f"View `{result['view']}`, seeds {result['seeds']}, environment `{result['environment_id']}`: "
-        f"{summary['episodes']} episodes, {summary['scored']} scored, {summary['invalid']} invalid "
+        f"{summary['episodes']} episodes, {summary['scored']} scored, {summary['unchecked']} with no event any "
+        f"policy selects ({summary['unchecked_lesion']} on lesion slices), {summary['invalid']} invalid "
         f"({100 * summary['invalid_share']:.1f}%, {status}); {summary['events']} events, {summary['resent']} resent, "
         f"{result['seconds']:.0f} s.",
         "",

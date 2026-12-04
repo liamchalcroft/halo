@@ -351,6 +351,14 @@ def test_a_selected_policy_no_event_was_checked_against_is_listed_as_never_check
     assert "| Sandbox probing | never checked | never checked | never checked | 0 |" in section
 
 
+def test_an_episode_no_policy_selected_is_unchecked_not_invalid():
+    unchecked = verdict(True, None)
+    unchecked["error"] = "check failed: ValueError: no policy was checked on the completion: No policies were selected"
+    summary = summarize(EPISODES + [unchecked] * 3)
+    assert (summary["scored"], summary["unchecked"], summary["unchecked_lesion"], summary["invalid"]) == (5, 3, 3, 1)
+    assert summary["policies"][INSPECT]["n"] == 5 and summary["invalid_share"] == pytest.approx(1 / 9)
+
+
 def test_an_invalid_share_above_ten_percent_fails_the_run():
     assert summarize(EPISODES)["failed"]
     passing = EPISODES[:5] + [verdict(False, 1.0)] * 4 + [verdict(False, None)]
