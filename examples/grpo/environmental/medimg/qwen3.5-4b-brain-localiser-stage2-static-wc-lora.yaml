@@ -1,6 +1,6 @@
 # Stage 2, static + White Circle arm: the static arm (qwen3.5-4b-brain-localiser-stage2-static-lora.yaml) plus the
 # forged + White Circle arm's term at weight 0.25. It differs from the static arm only in that term, output_dir and run
-# name, and from the forged + White Circle arm only in dataset, events_per_second, output_dir and run name.
+# name, and from the forged + White Circle arm only in dataset, output_dir and run name.
 # Base: the frozen Stage 1 winner, C0@25 (plain MaxRL continuing off@40, no causal credit), merged.
 # On Modal (H100:2; tool cells confined on the container, medimg.rl.modal_grpo):
 #   modal run medimg/rl/modal_grpo.py --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-stage2-static-wc-lora.yaml \

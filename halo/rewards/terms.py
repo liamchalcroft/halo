@@ -440,7 +440,7 @@ class WhiteCircleTerm(ScoredTerm):
     lists ``policies`` or a ``checklist``, not both. ``max_retries`` bounds the retries of a rate-limited (429),
     unavailable (503) or never-sent request, ``rate_limit_resends`` the resends of the events the API's per-second
     event limit failed inside an answered request. ``events_per_second`` caps the events every White Circle request
-    on the host sends in one clock second, and each request's events, at that number."""
+    on the host sends in one clock second at that number, and sends one event per request."""
 
     source: ClassVar[str] = "whitecircle"
     views: ClassVar[tuple[View, ...]] = (View.FINAL, View.FULL)

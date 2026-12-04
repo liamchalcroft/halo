@@ -871,9 +871,9 @@ def test_a_host_budget_holds_each_clock_second_to_its_events_and_its_first_half(
     assert reserve(4) == 110.2
 
 
-def test_events_per_second_sends_requests_that_fit_one_second(server, host_clock):
-    """A 4-event conversation at 3 events per second goes in requests of 3 and 1 under one session, the second in the
-    next clock second; without the option it is one request at once."""
+def test_events_per_second_sends_one_event_per_request(server, host_clock):
+    """A 4-event conversation at 3 events per second goes one event per request, in order, under one session: three in
+    the first clock second and the fourth in the next; without the option it is one request at once."""
 
     def handler(request):
         host_clock.sends.append(host_clock.now)
@@ -883,14 +883,28 @@ def test_events_per_second_sends_requests_that_fit_one_second(server, host_clock
     term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", events_per_second=3)
     [result] = _score(term, [_tool_sample()])
     bodies = [json.loads(r.content) for r in requests]
-    assert [len(b["events"]) for b in bodies] == [3, 1]
-    assert bodies[0]["external_session_id"] == bodies[1]["external_session_id"]
-    assert host_clock.sends == [100.1, pytest.approx(101.02)]
+    assert [[e["event_id"] for e in b["events"]] for b in bodies] == [["e0"], ["e1"], ["e2"], ["e3"]]
+    assert len({b["external_session_id"] for b in bodies}) == 1
+    assert host_clock.sends == [100.1, 100.1, 100.1, pytest.approx(101.02)]
     assert result.score == 1.0 and result.error is None
 
     [result] = _score(FULL, [_tool_sample()])
-    assert len(requests) == 3 and len(json.loads(requests[2].content)["events"]) == 4
-    assert host_clock.sends[2] == pytest.approx(101.02)
+    assert len(requests) == 5 and len(json.loads(requests[4].content)["events"]) == 4
+    assert host_clock.sends[4] == pytest.approx(101.02)
+
+
+def test_one_event_per_request_never_limits_an_event_ahead_of_an_accepted_one(server, host_clock):
+    """A limit that fails the first event of a request and accepts the later ones leaves the completion unscored; under
+    events_per_second each limited event goes again alone before the next is sent, and the completion is scored."""
+    requests = server(_rate_limiting(lambda n: (0,)))
+    [straddled] = _score(TERM, [_sample()])
+    assert straddled.score is None and "ahead of a later event it accepted" in straddled.error
+
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", events_per_second=3)
+    [result] = _score(term, [_sample()])
+    sent = [[e["event_id"] for e in json.loads(r.content)["events"]] for r in requests[1:]]
+    assert sent == [["e0"], ["e0"], ["e1"], ["e1"], ["e2"], ["e2"]]
+    assert result.score == 1.0 and result.error is None and result.metrics[RESENDS] == 3.0
 
 
 def test_the_host_budget_is_shared_by_every_process(tmp_path):

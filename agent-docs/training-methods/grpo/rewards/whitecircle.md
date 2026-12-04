@@ -98,7 +98,7 @@ for a separate fault, so that one fault matches one item.
 | `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
 | `rate_limit_resends` | `8` | Number of resends of the events the API failed for its per-second limit ([Rate-limited events](#rate-limited-events)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |
-| `events_per_second` | unset | Events every White Circle request on the host may send in one clock second, and the most one request carries ([Rate-limited events](#rate-limited-events)) |
+| `events_per_second` | unset | Events every White Circle request on the host may send in one clock second; each request then carries one event ([Rate-limited events](#rate-limited-events)) |
 | `on_error` | `invalid` | Reward of a completion without a score ([Outages](README.md#outages)) |
 
 ## Failures
@@ -142,8 +142,9 @@ Many scorers sending at once make that likely: a request whose events straddle a
 event limited and a later one accepted, and the completion gets no score. `events_per_second` (4 under a 5-per-second
 limit) keeps every request on the host to one budget: each request reserves its events in the first clock second that
 still has room, counted in a file under the temp directory that every process on the host locks, and goes out only in
-the first half of that second. A conversation then goes in requests of at most `events_per_second` events under its
-session. The budget is per host, so a job on several nodes sets it to the limit divided by the node count.
+the first half of that second. A conversation then goes one event per request under its session: the host clock can be
+offset from the API's windows, so a request of several events can still straddle a boundary, and a lone event cannot.
+The budget is per host, so a job on several nodes sets it to the limit divided by the node count.
 
 A completion gets no score when:
 

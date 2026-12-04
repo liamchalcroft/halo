@@ -46,7 +46,7 @@ rewards:
     on_error: invalid  # a missing verdict takes the episode out of its group baseline; never priced 0 silently
     request_timeout: 20
     max_retries: 2  # caps one check at 20 x 3 + 8 x 2 = 76 s inside episode_timeout
-    events_per_second: 4  # one budget for every actor's scorer under the account's 5 events per second
+    events_per_second: 3  # one budget for every actor's scorer under the account's 5 events per second
 
 # --- Rollouts ---
 rollout_server_url: "http://127.0.0.1:8000"

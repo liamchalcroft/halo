@@ -110,7 +110,8 @@ def _rate_limited(sent: Sequence[Event], answered: Mapping[str, EventResult]) ->
     if not all(limited[first:]):
         raise ValueError(
             f"the API rate-limited event {sent[first].event_id} ahead of a later event it accepted, so a resend would "
-            "be checked against the later turns of its conversation; lower the event rate (events_per_second)"
+            "be checked against the later turns of its conversation; set events_per_second, which sends one event per "
+            "request"
         )
     return list(sent[first:])
 
@@ -142,9 +143,9 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
 
 class WhiteCircleScorer(Scorer):
     """One request per sample, so no completion is checked against another's conversation; a conversation over
-    :data:`MAX_EVENTS_PER_REQUEST` events (or the term's ``events_per_second``) goes in consecutive requests under one
-    ``external_session_id``, and the events the API failed for its per-second limit are resent under it before any
-    later event. The key is read from :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK
+    :data:`MAX_EVENTS_PER_REQUEST` events (over one under the term's ``events_per_second``) goes in consecutive requests
+    under one ``external_session_id``, and the events the API failed for its per-second limit are resent under it
+    before any later event. The key is read from :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK
     client."""
 
     term_type = WhiteCircleTerm
@@ -177,7 +178,9 @@ class WhiteCircleScorer(Scorer):
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
             client = self._connect()
             per_second = self.term.events_per_second
-            size = min(MAX_EVENTS_PER_REQUEST, per_second or MAX_EVENTS_PER_REQUEST)
+            # A clock offset from the API's windows can split a request of several events across two, limiting an
+            # early event ahead of an accepted later one; a lone event is limited or accepted whole.
+            size = 1 if per_second else MAX_EVENTS_PER_REQUEST
             for start in range(0, len(events), size):
                 pending = events[start : start + size]
                 for resend in range(self.term.rate_limit_resends + 1):
