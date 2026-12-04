@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 
 from medimg import credentials, hf_jobs
 from medimg.env.host_lockdown import lock_host_for_cells
@@ -79,9 +80,9 @@ def publish(staging: pathlib.Path, dest: pathlib.Path) -> list[str]:
     return skipped
 
 
-def play(spec: dict, run: dict, env: dict[str, str]) -> int:
-    """One eval: root claims a final run's seal first and uploads it whatever the eval's outcome; the run's regular
-    files go from staging to eval_run.OUT_ROOT and the volume. Returns the eval's exit code."""
+def play(spec: dict, run: dict, env: dict[str, str], upload: Callable[[str], None]) -> int:
+    """One eval: root claims a final run's seal first and hands it to ``upload`` whatever the eval's outcome; the run's
+    regular files go from staging to eval_run.OUT_ROOT, then to ``upload``. Returns the eval's exit code."""
     out_root = pathlib.Path(eval_run.OUT_ROOT)
     seal = eval_run.seal(out_root, run["model"], run["run_id"]) if spec["final"] else None
     try:
@@ -91,10 +92,10 @@ def play(spec: dict, run: dict, env: dict[str, str]) -> int:
         staged = pathlib.Path(STAGING, run["run_id"])
         if staged.is_dir() and not staged.is_symlink():
             publish(staged, out_root / run["run_id"])
-            hf_jobs.upload(str(out_root / run["run_id"]))
+            upload(str(out_root / run["run_id"]))
     finally:
         if seal:
-            hf_jobs.upload(str(seal))
+            upload(str(seal))
     return code
 
 
@@ -116,13 +117,17 @@ def run_job() -> None:
     env = {**credentials.without_credentials(os.environ), "HALO_EVAL_COMMIT": spec["commit"]}
     env.pop(hf_jobs.SPEC_ENV)
     logger.info("this process holds %s; the eval gets none of them", ", ".join(credentials.held(os.environ)))
-    codes = {run["run_id"]: play(spec, run, env) for run in spec["runs"]}
+    codes = {run["run_id"]: play(spec, run, env, hf_jobs.upload) for run in spec["runs"]}
     logger.info("exit codes: %s", json.dumps(codes))
     if any(codes.values()):
         sys.exit(1)
 
 
-def submit(args: argparse.Namespace) -> None:
+def build_spec(args: argparse.Namespace) -> dict:
+    """The runs' spec from :func:`add_eval_arguments`' options; refuses a run off the frozen contract (unless
+    exploratory), a run id the volume already holds, and a final run of a model that already had one."""
+    if not (args.run and args.eval_set):
+        raise SystemExit("--run and --eval-set are required")
     runs = [{"run_id": run_id, "model": model, "mode": mode} for run_id, model, mode in args.run]
     if len({run["run_id"] for run in runs}) != len(runs):
         raise SystemExit("every --run needs its own run id")
@@ -159,15 +164,19 @@ def submit(args: argparse.Namespace) -> None:
     passed += ["--final"] * args.final + ["--exploratory"] * args.exploratory
     passed += [f"--limit={args.limit}"] * bool(args.limit) + [f"--seeds={args.seeds}"] * bool(args.seeds)
     passed += [f"--temperature={args.temperature}"] * (args.temperature is not None)
-    spec = {
+    return {
         "runs": runs,
         "eval_set": args.eval_set,
         "args": passed,
         "final": args.final,
         "commit": hf_jobs.checkout_commit(),
     }
+
+
+def submit(args: argparse.Namespace) -> None:
+    spec = build_spec(args)
     hf_jobs.submit(
-        name=f"eval-{'+'.join(run['run_id'] for run in runs)}"[:80],
+        name=f"eval-{'+'.join(run['run_id'] for run in spec['runs'])}"[:80],
         module="medimg.eval.hf_eval",
         spec=spec,
         flavor=args.flavor,
@@ -176,9 +185,8 @@ def submit(args: argparse.Namespace) -> None:
     )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--in-job", action="store_true", help=argparse.SUPPRESS)
+def add_eval_arguments(parser: argparse.ArgumentParser) -> None:
+    """The options every eval launcher takes: the runs, the eval set and the contract's deviations."""
     parser.add_argument(
         "--run",
         nargs=3,
@@ -194,14 +202,18 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="exploratory only")
     parser.add_argument("--seeds", default="", help="exploratory only")
     parser.add_argument("--temperature", type=float, help="exploratory only (default: the contract's)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--in-job", action="store_true", help=argparse.SUPPRESS)
+    add_eval_arguments(parser)
     parser.add_argument("--flavor", default="h200")
     parser.add_argument("--timeout", default="3h", help="HF Jobs timeout (e.g. 90m, 3h)")
     parser.add_argument("--dry-run", action="store_true", help="print the job spec and commands, submit nothing")
     args = parser.parse_args()
     if args.in_job:
         run_job()
-    elif not (args.run and args.eval_set):
-        parser.error("--run and --eval-set are required")
     else:
         submit(args)
 

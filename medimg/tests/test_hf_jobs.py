@@ -127,13 +127,13 @@ def final_play(tmp_path, monkeypatch):
 
 def test_a_final_runs_seal_is_roots_claimed_before_the_eval_and_uploaded_when_it_fails(final_play, tmp_path):
     spec = {"eval_set": "/runs/eval-sets/test", "args": [], "final": True}
-    assert hf_eval.play(spec, {"run_id": "t1", "model": "m", "mode": "tools"}, {}) == 1
+    assert hf_eval.play(spec, {"run_id": "t1", "model": "m", "mode": "tools"}, {}, hf_jobs.upload) == 1
     seal = eval_run.seal_path(tmp_path / "eval", "m")
     assert final_play["sealed_before_eval"] and f"--seal-claimed={seal}" in final_play["argv"]
     assert final_play["uploads"] == [str(tmp_path / "eval" / "t1"), str(seal)]
     assert (tmp_path / "eval" / "t1" / "metrics.json").exists()
     with pytest.raises(SystemExit, match="already had its final test run"):
-        hf_eval.play(spec, {"run_id": "t2", "model": "m", "mode": "tools"}, {})
+        hf_eval.play(spec, {"run_id": "t2", "model": "m", "mode": "tools"}, {}, hf_jobs.upload)
 
 
 def test_an_eval_refuses_a_seal_claimed_for_another_run(tmp_path):
