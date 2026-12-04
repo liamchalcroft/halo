@@ -98,6 +98,7 @@ for a separate fault, so that one fault matches one item.
 | `max_retries` | `4` | Number of retries of one request ([Failures](#failures)) |
 | `rate_limit_resends` | `8` | Number of resends of the events the API failed for its per-second limit ([Rate-limited events](#rate-limited-events)) |
 | `max_concurrency` | `8` | Maximum completions with a request in progress, per scorer (one scorer per rank or Ray actor) |
+| `events_per_second` | unset | Events every White Circle request on the host may send in one clock second, and the most one request carries ([Rate-limited events](#rate-limited-events)) |
 | `on_error` | `invalid` | Reward of a completion without a score ([Outages](README.md#outages)) |
 
 ## Failures
@@ -109,7 +110,7 @@ reaches the server. Client errors such as `400`, `401` and `403` also fail immed
 8 s, with a 1 s floor on `429`), and `Retry-After` is ignored.
 
 Requests in flight reach `max_concurrency` × terms × scorers: one scorer per trainer rank on the online arm, one per
-Ray actor on the environment arm. Halo applies no request-rate limit of its own. A completion keeps its slot while it
+Ray actor on the environment arm. Only `events_per_second` limits the request rate. A completion keeps its slot while it
 waits between attempts and resends, and Halo caps each `POST /api/events` call across all retries at
 `D = request_timeout × (max_retries + 1) + 8 × max_retries` s (`182` s at the defaults). With `R` =
 `rate_limit_resends`, each request of up to 50 events takes at most `(R + 1) × D + Σ_{i<R} min(2^i, 8) + 0.2 × R` s
@@ -136,6 +137,13 @@ results:
 - An event failed for any other reason, the monthly quota included, is not resent.
 
 At 5 events per second, scoring a step takes at least its events ÷ 5 seconds whatever the concurrency.
+
+Many scorers sending at once make that likely: a request whose events straddle a window boundary can have an early
+event limited and a later one accepted, and the completion gets no score. `events_per_second` (4 under a 5-per-second
+limit) keeps every request on the host to one budget: each request reserves its events in the first clock second that
+still has room, counted in a file under the temp directory that every process on the host locks, and goes out only in
+the first half of that second. A conversation then goes in requests of at most `events_per_second` events under its
+session. The budget is per host, so a job on several nodes sets it to the limit divided by the node count.
 
 A completion gets no score when:
 

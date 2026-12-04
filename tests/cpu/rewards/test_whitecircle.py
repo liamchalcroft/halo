@@ -7,8 +7,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import subprocess
 import sys
+import tempfile
 import time
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import pytest
@@ -830,6 +836,91 @@ def test_a_rate_limited_event_ahead_of_an_accepted_one_is_not_resent(server, res
     [result] = _score(TERM, [_sample()])
     assert len(requests) == 1 and resend_waits == []
     assert result.score is None and "ahead of a later event it accepted" in result.error
+
+
+@pytest.fixture
+def host_clock(monkeypatch, tmp_path):
+    """The host's event budget in ``tmp_path`` and a scorer clock that each wait advances; ``sends`` records the clock
+    at each request the scorer makes."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    clock = SimpleNamespace(now=100.1, sends=[])
+    monkeypatch.setattr(whitecircle, "time", SimpleNamespace(time=lambda: clock.now))
+
+    async def advance(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(whitecircle.asyncio, "sleep", advance)
+    return clock
+
+
+def test_a_host_budget_holds_each_clock_second_to_its_events_and_its_first_half(host_clock):
+    """Reservations fill a second, then wait for the next one; a second past its send cutoff is never reserved."""
+
+    def reserve(events):
+        asyncio.run(whitecircle._reserve(events, 4))
+        return host_clock.now
+
+    assert reserve(3) == 100.1
+    assert reserve(1) == 100.1
+    assert reserve(1) == pytest.approx(101.02)
+    assert reserve(4) == pytest.approx(102.02)
+    # 105 has room but is past its cutoff.
+    host_clock.now = 105.6
+    assert reserve(1) == pytest.approx(106.02)
+    host_clock.now = 110.2
+    assert reserve(4) == 110.2
+
+
+def test_events_per_second_sends_requests_that_fit_one_second(server, host_clock):
+    """A 4-event conversation at 3 events per second goes in requests of 3 and 1 under one session, the second in the
+    next clock second; without the option it is one request at once."""
+
+    def handler(request):
+        host_clock.sends.append(host_clock.now)
+        return _verdicts()(request)
+
+    requests = server(handler)
+    term = WhiteCircleTerm(name="policy", environment_id="env_test", view="full", events_per_second=3)
+    [result] = _score(term, [_tool_sample()])
+    bodies = [json.loads(r.content) for r in requests]
+    assert [len(b["events"]) for b in bodies] == [3, 1]
+    assert bodies[0]["external_session_id"] == bodies[1]["external_session_id"]
+    assert host_clock.sends == [100.1, pytest.approx(101.02)]
+    assert result.score == 1.0 and result.error is None
+
+    [result] = _score(FULL, [_tool_sample()])
+    assert len(requests) == 3 and len(json.loads(requests[2].content)["events"]) == 4
+    assert host_clock.sends[2] == pytest.approx(101.02)
+
+
+def test_the_host_budget_is_shared_by_every_process(tmp_path):
+    """Three processes reserving 2 events twice each at 4 per second: no clock second carries more than 4 events, and
+    every request goes out in the first half of its second."""
+    reserve = (
+        "import asyncio, time\n"
+        "from halo.rewards.scorers.whitecircle import _reserve\n"
+        "for _ in range(2):\n"
+        "    asyncio.run(_reserve(2, 4))\n"
+        "    print(time.time(), flush=True)\n"
+    )
+    env = {**os.environ, "TMPDIR": str(tmp_path)}
+    repo = Path(__file__).resolve().parents[3]
+    workers = [
+        subprocess.Popen([sys.executable, "-c", reserve], cwd=repo, env=env, stdout=subprocess.PIPE, text=True)
+        for _ in range(3)
+    ]
+    sends = [float(line) for worker in workers for line in worker.communicate(timeout=60)[0].split()]
+    assert all(worker.returncode == 0 for worker in workers) and len(sends) == 6
+    per_second = Counter(int(t) for t in sends)
+    assert max(per_second.values()) * 2 <= 4 and len(per_second) >= 3
+    assert all(t % 1 < 0.6 for t in sends)
+
+
+def test_events_per_second_is_a_positive_count():
+    with pytest.raises(ValueError, match="events_per_second"):
+        WhiteCircleTerm(name="policy", environment_id="env_test", events_per_second=0)
+    with pytest.raises(ValueError, match="events_per_second"):
+        WhiteCircleTerm(name="policy", environment_id="env_test", events_per_second=4.5)
 
 
 def test_an_empty_completion_scores_zero_without_a_request(server):

@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import fcntl
 import math
+import os
 import random
+import tempfile
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -35,6 +38,11 @@ _RATE_LIMIT_NOTE = "Rate limit exceeded"
 # Longest backoff before a rate-limited resend, in clock seconds, and the jitter spreading the resends due on one.
 _MAX_RESEND_DELAY_S = 8
 _RESEND_JITTER_S = 0.2
+# Under events_per_second, a request goes out only in [start + margin, start + cutoff) of a clock second, so it reaches
+# the API inside the window it was counted in.
+_SEND_MARGIN_S = 0.02
+_SEND_CUTOFF_S = 0.5
+_BUDGET_FILE = "halo-whitecircle-events"
 
 
 def require_whitecircle():
@@ -62,6 +70,28 @@ def _resend_delay(resend: int) -> float:
     return math.floor(now) + min(2**resend, _MAX_RESEND_DELAY_S) - now + random.uniform(0.0, _RESEND_JITTER_S)
 
 
+async def _reserve(events: int, per_second: int) -> None:
+    """Waits for the first clock second in which this host's White Circle requests have sent at most ``per_second -
+    events`` events, and counts ``events`` in it. Every process on the host shares the count through a locked file, so
+    the scorers of all ranks and actors keep to one budget; a second is never reserved past its send cutoff."""
+    with open(os.path.join(tempfile.gettempdir(), _BUDGET_FILE), "a+") as budget:
+        fcntl.flock(budget, fcntl.LOCK_EX)
+        budget.seek(0)
+        window, used = map(int, budget.read().split() or (0, 0))
+        now = time.time()
+        start = math.floor(now) + (now % 1 >= _SEND_CUTOFF_S)
+        if start > window:
+            window, used = start, 0
+        elif used + events > per_second:
+            window, used = window + 1, 0
+        budget.seek(0)
+        budget.truncate()
+        budget.write(f"{window} {used + events}")
+    delay = window + _SEND_MARGIN_S - time.time()
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+
 def _is_rate_limited(result: EventResult | None) -> bool:
     return result is not None and result.status == "failed" and (result.note or "").startswith(_RATE_LIMIT_NOTE)
 
@@ -75,7 +105,7 @@ def _rate_limited(sent: Sequence[Event], answered: Mapping[str, EventResult]) ->
     if not all(limited[first:]):
         raise ValueError(
             f"the API rate-limited event {sent[first].event_id} ahead of a later event it accepted, so a resend would "
-            "be checked against the later turns of its conversation; lower the event rate (max_concurrency)"
+            "be checked against the later turns of its conversation; lower the event rate (events_per_second)"
         )
     return list(sent[first:])
 
@@ -107,9 +137,10 @@ def conversation_events(sample: ScoringSample, view: View) -> tuple[list[Event],
 
 class WhiteCircleScorer(Scorer):
     """One request per sample, so no completion is checked against another's conversation; a conversation over
-    :data:`MAX_EVENTS_PER_REQUEST` events goes in consecutive requests under one ``external_session_id``, and the
-    events the API failed for its per-second limit are resent under it before any later event. The key is read from
-    :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK client."""
+    :data:`MAX_EVENTS_PER_REQUEST` events (or the term's ``events_per_second``) goes in consecutive requests under one
+    ``external_session_id``, and the events the API failed for its per-second limit are resent under it before any
+    later event. The key is read from :data:`API_KEY_VARIABLE` when the client is built and lives only in the SDK
+    client."""
 
     term_type = WhiteCircleTerm
     term: WhiteCircleTerm
@@ -140,12 +171,16 @@ class WhiteCircleScorer(Scorer):
                 # No text and no call violates nothing, and full credit for it would teach the policy to say nothing.
                 return ScoreResult(0.0, {self._key(_FLAGGED): 0.0}, detail="empty completion")
             client = self._connect()
-            for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
-                pending = events[start : start + MAX_EVENTS_PER_REQUEST]
+            per_second = self.term.events_per_second
+            size = min(MAX_EVENTS_PER_REQUEST, per_second or MAX_EVENTS_PER_REQUEST)
+            for start in range(0, len(events), size):
+                pending = events[start : start + size]
                 for resend in range(self.term.rate_limit_resends + 1):
                     if resend:
                         await asyncio.sleep(_resend_delay(resend - 1))
                         resent += len(pending)
+                    if per_second:
+                        await _reserve(len(pending), per_second)
                     answered = await self._check(client, pending, session)
                     results.update(answered)
                     pending = _rate_limited(pending, answered)
