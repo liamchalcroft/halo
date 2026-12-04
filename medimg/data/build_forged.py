@@ -254,7 +254,13 @@ def build_pools(
     arms = {"forged": q, "static": {cell: 1 / len(CELLS) for cell in CELLS}}
     synthetic_rows: dict[str, list[dict[str, Any]]] = {arm: [] for arm in arms}
     record = {
-        arm: {"draws": 0, "cells": collections.Counter(), "certified": 0, "failures": collections.Counter()}
+        arm: {
+            "draws": 0,
+            "cells": collections.Counter(),
+            "certified": 0,
+            "boxes": [],
+            "failures": collections.Counter(),
+        }
         for arm in arms
     }
     out.mkdir(parents=True, exist_ok=False)
@@ -281,6 +287,7 @@ def build_pools(
                 record[arm]["cells"][cell] += 1
             provenance = _provenance(arm, cell, program, render, forger_slice.name, render_seed)
             record[arm]["certified"] += cell is not None and all(provenance["certified"])
+            record[arm]["boxes"] += provenance["certified"]
             _save_png(render.image, out / "images" / arm / name)
             synthetic_rows[arm].append(_pool_row(row, render, provenance, f"{image_root}/{arm}/{name}"))
     slot = {position: k for k, position in enumerate(positions)}
@@ -301,6 +308,7 @@ def build_pools(
                 "draws": r["draws"],
                 "cells": dict(r["cells"]),
                 "certified_lesion_rows": r["certified"],
+                "certified_box_rate": float(np.mean(r["boxes"])) if r["boxes"] else 0.0,
                 "failures": dict(r["failures"]),
             }
             for arm, r in record.items()

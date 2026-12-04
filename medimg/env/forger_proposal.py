@@ -1,6 +1,6 @@
 """The Forger's proposal over lesion cells: the tool-regret utility U = 4 S_t (1 - S_t) (1 - S_d) of each cell from
-probe counts, the fitted distribution q (a softmax of U with a uniform floor, a per-kind quota, and cells the gate or
-the visibility certificate rarely pass held at zero), and the draw of a lesion program from a cell for one slice.
+probe counts, the fitted distribution q (a softmax of U with a uniform floor, a per-kind quota, and cells the gate rarely passes
+held at zero), and the draw of a lesion program from a cell for one slice.
 """
 
 import collections
@@ -23,7 +23,6 @@ TEMPERATURE = 0.1
 UNIFORM_FLOOR = 0.2
 KIND_QUOTA = 0.08
 MIN_ACCEPTANCE = 0.3
-MIN_CERTIFIED = 0.3
 # On T1, a focal, subtle or multifocal lesion is dark with this probability and bright otherwise, so dark-on-T1
 # lesions (which can read as CSF) make about half of a cell, not all of it.
 DARK_ON_T1 = 0.5
@@ -40,8 +39,9 @@ COUNT = (2, 5)
 
 @dataclass(frozen=True)
 class CellCounts:
-    """One cell's probe counts: solved over played episodes with tools and without, and the share of its draws the
-    gate accepted and of its accepted renders the certificate passed."""
+    """One cell's probe counts: solved over played episodes with tools and without, the share of its draws the gate
+    accepted, and the share of its accepted renders' gold boxes the certificate passed. The certificate is logged
+    only: focal_anomalies' fixed patch misses lesions far larger than it, so it is no test of visibility."""
 
     tools_solved: int
     tools_episodes: int
@@ -70,17 +70,17 @@ def kind_of(cell: str) -> str:
 
 
 def is_eligible(counts: CellCounts) -> bool:
-    return counts.acceptance >= MIN_ACCEPTANCE and counts.certified >= MIN_CERTIFIED
+    return counts.acceptance >= MIN_ACCEPTANCE
 
 
 def fit_proposal(counts: dict[str, CellCounts]) -> dict[str, float]:
     """q over CELLS: (1 - UNIFORM_FLOOR) softmax(U / TEMPERATURE) + UNIFORM_FLOOR uniform over the eligible cells
-    (a cell the probe never played, or one under MIN_ACCEPTANCE or MIN_CERTIFIED, gets 0), U from Beta(1, 1)
+    (a cell the probe never played, or one under MIN_ACCEPTANCE, gets 0), U from Beta(1, 1)
     posterior means. Every kind with an eligible cell is then raised to KIND_QUOTA of the mass, taken from the
     other kinds' mass above the floor, so no eligible cell falls under UNIFORM_FLOOR / (eligible cells)."""
     eligible = [cell for cell in CELLS if cell in counts and is_eligible(counts[cell])]
     if not eligible:
-        raise ValueError("no cell passes the acceptance and certificate floors: the probe leaves nothing to propose")
+        raise ValueError("no cell passes the acceptance floor: the probe leaves nothing to propose")
     utility = np.array([tool_regret_utility(counts[c].tools_rate, counts[c].direct_rate) for c in eligible])
     soft = np.exp((utility - utility.max()) / TEMPERATURE)
     floor = UNIFORM_FLOOR / len(eligible)

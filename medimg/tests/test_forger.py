@@ -266,14 +266,14 @@ def counts(tools=(0, 10), direct=(0, 10), acceptance=0.8, certified=0.8) -> Cell
 
 @pytest.fixture
 def planted() -> tuple[dict[str, CellCounts], str, list[str]]:
-    """Every cell unsolved with tools, except a best cell solved half the time with tools and never without, and two
-    cells with an even higher U that the gate or the certificate rarely pass."""
+    """Every cell unsolved with tools, except a best cell solved half the time with tools and never without, a cell
+    with an even higher U that the gate rarely passes, and a cell the certificate rarely passes, which stays eligible."""
     table = {cell: counts() for cell in CELLS}
     table["ring/high/small"] = counts(tools=(5, 10))
     table["focal/high/small"] = counts(tools=(10, 20), direct=(0, 40), acceptance=0.2)
-    table["subtle/low/small"] = counts(tools=(10, 20), direct=(0, 40), certified=0.25)
+    table["subtle/low/small"] = counts(certified=0.0)
     table["multifocal/low/large"] = counts(tools=(9, 10), direct=(9, 10))
-    return table, "ring/high/small", ["focal/high/small", "subtle/low/small"]
+    return table, "ring/high/small", ["focal/high/small"]
 
 
 def test_the_fitted_proposal_favours_the_best_cell_within_floor_quota_and_exclusions(planted):
@@ -281,6 +281,7 @@ def test_the_fitted_proposal_favours_the_best_cell_within_floor_quota_and_exclus
     q = fit_proposal(table)
     assert set(q) == set(CELLS) and abs(sum(q.values()) - 1) < 1e-9
     assert all(q[cell] == 0.0 for cell in excluded)
+    assert q["subtle/low/small"] > 0.0
     assert max(q, key=q.get) == best and q[best] > 0.3
     eligible = [cell for cell in CELLS if cell not in excluded]
     assert all(q[cell] >= 0.2 / len(eligible) - 1e-12 for cell in eligible)
@@ -328,7 +329,9 @@ def test_a_record_is_solved_only_when_every_gold_box_and_nothing_else_is_found()
 
 def test_the_read_out_fits_q_toward_the_cell_the_tools_solve_and_the_direct_reading_does_not():
     gold, hit, miss = [[100, 100, 20, 20]], [[100, 100, 120, 120]], [[300, 300, 320, 320]]
-    rows = [{"image": f"images/{cell}.png", "forgery": {"cell": cell}} for cell in CELLS]
+    rows = [
+        {"image": f"images/{cell}.png", "forgery": {"cell": cell, "certified": [True, False, False]}} for cell in CELLS
+    ]
     rows.append({"image": "images/sham.png", "forgery": {"cell": None}})
     draws = {cell: {"draws": 10, "accepted": 8, "certified": 6} for cell in CELLS}
     best = "focal/high/large"
@@ -340,7 +343,9 @@ def test_the_read_out_fits_q_toward_the_cell_the_tools_solve_and_the_direct_read
     assert max(result["q"], key=result["q"].get) == best
     assert result["cells"][best]["tools"] == [3, 8] and result["cells"][best]["S_t"] == pytest.approx(0.4)
     assert result["cells"][best]["rho"] == pytest.approx(0.4 - 0.1)
-    assert result["cells"][best]["acceptance"] == 0.8 and result["cells"][best]["certified"] == 0.75
+    assert result["cells"][best]["acceptance"] == 0.8
+    assert result["cells"][best]["certified_per_box"] == pytest.approx(1 / 3)
+    assert result["cells"][best]["certified_per_render"] == 0.75
     assert result["shams"] == {"tools": [8, 8], "direct": [0, 8]}
     with pytest.raises(SystemExit, match="not in the probe set"):
         forger_probe.read_out(rows, draws, [record("images/other.png", gold, hit)], direct)

@@ -1,7 +1,7 @@
 """The tool-regret probe's read-out: from the probe set (medimg.data.build_forged probe) and the eval records of one
 model on it with tools and without, each cell's solve rates S_t and S_d (Beta(1, 1) posterior means), tool regret
-rho = S_t - S_d, utility U, gate acceptance and certificate rate; the fitted proposal q over the cells; and the
-shams' solve rates.
+rho = S_t - S_d, utility U, gate acceptance, and the certificate rate per gold box and per render (logged, not
+fitted); the fitted proposal q over the cells; and the shams' solve rates.
 
     python -m medimg.eval.forger_probe --probe-set <dir> --tools <tools predictions.jsonl> \
         --direct <no_tools predictions.jsonl> --out <q.json>
@@ -61,13 +61,17 @@ def read_out(
 ) -> dict[str, Any]:
     """Per-cell statistics, the fitted q, its normalised entropy and per-kind shares, and the shams' solve rates."""
     cell_of_image = {row["image"]: row[eval_set.FORGERY_FIELD]["cell"] for row in rows}
+    boxes: dict[str, list[bool]] = collections.defaultdict(list)
+    for row in rows:
+        if row[eval_set.FORGERY_FIELD]["cell"] is not None:
+            boxes[row[eval_set.FORGERY_FIELD]["cell"]] += row[eval_set.FORGERY_FIELD]["certified"]
     tools, direct = _solves(tools_records, cell_of_image), _solves(direct_records, cell_of_image)
     counts = {
         cell: CellCounts(
             *tools[cell],
             *direct[cell],
             acceptance=draws[cell]["accepted"] / max(draws[cell]["draws"], 1),
-            certified=draws[cell]["certified"] / max(draws[cell]["accepted"], 1),
+            certified=float(np.mean(boxes[cell])) if boxes[cell] else 0.0,
         )
         for cell in CELLS
         if cell in draws and tools[cell][1] and direct[cell][1]
@@ -82,7 +86,8 @@ def read_out(
             "tools": [c.tools_solved, c.tools_episodes],
             "direct": [c.direct_solved, c.direct_episodes],
             "acceptance": c.acceptance,
-            "certified": c.certified,
+            "certified_per_box": c.certified,
+            "certified_per_render": draws[cell]["certified"] / max(draws[cell]["accepted"], 1),
             "eligible": is_eligible(c),
             "q": q[cell],
         }
