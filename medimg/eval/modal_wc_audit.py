@@ -4,7 +4,7 @@ audited one after another, never in parallel, as the project's event limit is sh
 this host as ``<out>/<run_id>.<view>.s<seeds>.<environment>.json``, and ``<out>/wc-audit.md`` is rebuilt from every
 result there:
     modal run medimg/eval/modal_wc_audit.py --runs c2-sft-tools,c3-off40-tools --environment-id <id> \\
-        --out <dir> [--seeds 0] [--view full] [--limit 5]"""
+        --out <dir> [--seeds 0] [--view full] [--limit 5] [--images images/a.png,images/b.png]"""
 
 import json
 import logging
@@ -54,6 +54,7 @@ def main(
     seeds: str = "0",
     view: str = "full",
     limit: int = 0,
+    images: str = "",
     events_per_second: int = 5,
     concurrency: int = 8,
 ):
@@ -65,7 +66,11 @@ def main(
     options += ["--events-per-second", str(events_per_second), "--concurrency", str(concurrency)]
     if limit:
         options += ["--limit", str(limit)]
+    picked = images.split(",") if images else []
+    if picked:
+        options += ["--images", *picked]
     suffix = f"{view}.s{''.join(seed_list)}.{environment_id[:8]}" + (f".first{limit}" if limit else "")
+    suffix += f".pick{len(picked)}" if picked else ""
     for run_id in runs.split(","):
         result = audit.remote(run_id, options)
         (out_dir / f"{run_id}.{suffix}.json").write_text(json.dumps(result, indent=1) + "\n")

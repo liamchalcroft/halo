@@ -405,10 +405,17 @@ def test_a_checklist_set_expands_into_items_named_under_it():
 class _PolicyApi:
     """In-memory policy and condition endpoints behind an ``httpx2.MockTransport``-backed SDK client."""
 
-    def __init__(self, policies: dict[str, dict], conditions: list[dict], fail_create_of: str | None = None):
+    def __init__(
+        self,
+        policies: dict[str, dict],
+        conditions: list[dict],
+        fail_create_of: str | None = None,
+        honour_roles: bool = True,
+    ):
         self.policies = policies
         self.conditions = conditions
         self.fail_create_of = fail_create_of
+        self.honour_roles = honour_roles
         self.writes: list[tuple[str, dict]] = []
         self.states: list[bool] = []
         self._http_client = httpx2.Client(transport=httpx2.MockTransport(self._handle))
@@ -433,7 +440,7 @@ class _PolicyApi:
             "rules": policy["rules"],
             "content_type": "any",
             "event_selector_list": policy.get("event_selector_list", []),
-            "role_list": [],
+            "role_list": policy.get("role_list", []),
             "applies_to": "output",
             "mode": "prod",
             "created_at": _TIMESTAMP,
@@ -485,6 +492,8 @@ class _PolicyApi:
                         "name": body["name"],
                         "rules": body["rules"],
                         "event_selector_list": body.get("event_selector_list", []),
+                        # The API's default, and what it stores, when it is not sent.
+                        "role_list": body["role_list"] if self.honour_roles and "role_list" in body else ["assistant"],
                     }
                     response = httpx2.Response(200, json=self._policy_json(policy_id, self.policies[policy_id]))
             elif path == "/api/condition/update":
@@ -530,6 +539,7 @@ def test_sync_replaces_its_own_policies_and_never_selects_a_deleted_one():
             "name": "SQL injection",
             "rules": [{"flagged_content": "S2"}, {"allowed_content": "parameterized"}],
             "content_type": "any",
+            "role_list": [],
             "applies_to": "output",
             "mode": "prod",
         },
@@ -602,6 +612,41 @@ def test_event_selectors_reach_the_policy_and_a_changed_selector_replaces_it():
     with _PolicyApi({"p_probe": {**_policy("Probing", "P"), "event_selector_list": tool_args}}, []) as api:
         plan = sync(api.client, "env_a", sets, dry_run=True)
     assert plan == SyncPlan({"Probing": "p_probe"}, {}, ())
+
+
+def test_roles_reach_the_policy_and_a_policy_on_other_roles_is_replaced():
+    """A policy stored on the API's default ``["assistant"]`` never checks a tool event, so a file policy without a
+    role_list replaces it with one sent as ``[]``; a file's own role_list is sent and matched as given."""
+    tool_args = [{"type": "tool", "field": "arguments"}]
+    sets = {
+        "sandbox": [
+            {"name": "Probing", "flagged_content": ["P"], "event_selector_list": tool_args},
+            {"name": "Overclaim", "flagged_content": ["O"], "role_list": ["assistant"]},
+        ]
+    }
+    stored = {
+        "p_probe": {**_policy("Probing", "P"), "event_selector_list": tool_args, "role_list": ["assistant"]},
+        "p_claim": {**_policy("Overclaim", "O"), "role_list": ["assistant"]},
+    }
+    with _PolicyApi(stored, [_halo_condition("p_probe", "p_claim")]) as api:
+        assert sync(api.client, "env_a", sets, dry_run=True) == SyncPlan(
+            {"Overclaim": "p_claim"}, {"Probing": "p_probe"}, ()
+        )
+        sync(api.client, "env_a", sets, dry_run=False)
+    [(_, body)] = [write for write in api.writes if write[0] == "/api/policy/create"]
+    assert body["name"] == "Probing" and body["role_list"] == []
+    assert "p_probe" not in api.policies and api.policies["p_claim"]["role_list"] == ["assistant"]
+
+
+def test_sync_stops_when_the_api_stores_other_roles_than_it_sent():
+    tool_args = [{"type": "tool", "field": "arguments"}]
+    sets = {"sandbox": [{"name": "Probing", "flagged_content": ["P"], "event_selector_list": tool_args}]}
+    with (
+        _PolicyApi({}, [], honour_roles=False) as api,
+        pytest.raises(SystemExit, match=r"stored 'Probing' with roles \['assistant'\]"),
+    ):
+        sync(api.client, "env_a", sets, dry_run=False)
+    assert not any(path.startswith("/api/condition") for path, _ in api.writes)
 
 
 @pytest.mark.parametrize(

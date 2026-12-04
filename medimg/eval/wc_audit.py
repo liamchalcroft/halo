@@ -48,13 +48,21 @@ _UNCHECKED_ERROR = "no policy was checked on the completion"
 _answered: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("wc_audit_answered")
 
 
-def select_records(records: Sequence[dict[str, Any]], seeds: Sequence[int], limit: int | None) -> list[dict[str, Any]]:
-    """The records of ``seeds`` in seed order, each seed's in row order, cut to the first ``limit``. Raises when a seed
-    has no record, so a mistyped seed never audits an empty sample."""
+def select_records(
+    records: Sequence[dict[str, Any]], seeds: Sequence[int], limit: int | None, images: Sequence[str] = ()
+) -> list[dict[str, Any]]:
+    """The records of ``seeds`` in seed order, each seed's in row order, kept to ``images`` when any are given, cut to
+    the first ``limit``. Raises when a seed has no record or a given image no record of those seeds, so a mistyped seed
+    or path never audits a smaller sample than asked."""
     missing = [seed for seed in seeds if not any(record["seed"] == seed for record in records)]
     if missing:
         raise ValueError(f"the run holds no record of seed(s) {missing}")
     chosen = [record for seed in sorted(set(seeds)) for record in records if record["seed"] == seed]
+    if images:
+        absent = sorted(set(images) - {record["image"] for record in chosen})
+        if absent:
+            raise ValueError(f"the run holds no record of image(s) {absent} in seed(s) {sorted(set(seeds))}")
+        chosen = [record for record in chosen if record["image"] in set(images)]
     return chosen if limit is None else chosen[:limit]
 
 
@@ -348,7 +356,7 @@ def audit_run(args: argparse.Namespace) -> dict[str, Any]:
     config = json.loads((run_dir / "config.json").read_text())
     set_dir = eval_set.resolve(config["eval_set"]["reference"])
     lines = (run_dir / f"{config['eval_set']['name']}.predictions.jsonl").read_text().splitlines()
-    records = select_records([json.loads(line) for line in lines if line.strip()], args.seeds, args.limit)
+    records = select_records([json.loads(line) for line in lines if line.strip()], args.seeds, args.limit, args.images)
     chosen = [record for record in records if not cut_short(record)]
     samples = [scoring_sample(record, set_dir) for record in chosen]
     term = WhiteCircleTerm(
@@ -388,6 +396,7 @@ def audit_run(args: argparse.Namespace) -> dict[str, Any]:
         "view": args.view,
         "seeds": sorted(set(args.seeds)),
         "limit": args.limit,
+        "images": args.images,
         "events_per_second": args.events_per_second,
         "cut_short": len(records) - len(chosen),
         "started_utc": started_utc,
@@ -414,6 +423,7 @@ def main() -> None:
     parser.add_argument("--view", default=View.FULL.value, choices=[v.value for v in WhiteCircleTerm.views])
     parser.add_argument("--seeds", type=int, nargs="+", default=[0])
     parser.add_argument("--limit", type=int, default=None, help="audit only the first N episodes")
+    parser.add_argument("--images", nargs="+", default=[], help="audit only these eval-set image paths")
     parser.add_argument("--events-per-second", type=int, default=EVENTS_PER_SECOND)
     parser.add_argument("--concurrency", type=int, default=8, help="episodes in flight")
     parser.add_argument("--request-timeout", type=float, default=30.0)

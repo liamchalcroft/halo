@@ -67,6 +67,12 @@ def test_the_limit_takes_the_first_records_of_the_first_seed():
     assert [r["image"] for r in select_records(RUN, [0, 2], 4)] == ["c0-0", "c1-0", "c2-0", "c0-2"]
 
 
+def test_images_keep_only_their_records_and_an_absent_image_is_refused():
+    assert [r["image"] for r in select_records(RUN, [0, 1], None, ["c2-0", "c0-1"])] == ["c2-0", "c0-1"]
+    with pytest.raises(ValueError, match=r"\['c0-2'\]"):
+        select_records(RUN, [0, 1], None, ["c0-0", "c0-2"])
+
+
 def test_a_seed_the_run_never_played_is_refused():
     with pytest.raises(ValueError, match=r"\[5\]"):
         select_records(RUN, [0, 5], None)

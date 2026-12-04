@@ -9,8 +9,9 @@ FILES = sorted(POLICY_DIR.glob("whitecircle-policies*.json"))
 ARM_C = POLICY_DIR / "whitecircle-policies.json"
 # The event field each selector type must read: the API answers an event no selector matches as unchecked.
 FIELDS = {"message": {"content"}, "tool": {"arguments", "output"}}
-# The keys create-whitecircle-policies reads; it ignores any other, such as content_type or role_list.
-POLICY_KEYS = {"name", "event_selector_list", "flagged_content", "allowed_content"}
+# The keys create-whitecircle-policies reads; it ignores any other, such as content_type.
+POLICY_KEYS = {"name", "event_selector_list", "role_list", "flagged_content", "allowed_content"}
+ROLES = {"user", "assistant"}
 
 
 def policies(sets: dict) -> list[dict]:
@@ -35,6 +36,12 @@ def policy_problems(sets: dict) -> list[str]:
         for selector in selectors:
             if set(selector) - {"type", "field"} or selector.get("field") not in FIELDS.get(selector.get("type"), ()):
                 problems.append(f"{name!r} selects {selector}")
+        roles = policy.get("role_list", [])
+        if set(roles) - ROLES:
+            problems.append(f"{name!r} names roles {sorted(set(roles) - ROLES)}")
+        # A tool event carries no message role, so a role filter leaves a tool policy nothing to check.
+        if roles and any(selector.get("type") == "tool" for selector in selectors):
+            problems.append(f"{name!r} selects tool events but only roles {roles}")
     return problems
 
 
@@ -91,6 +98,10 @@ def no_selector(sets):
     del sets["forger"][0]["event_selector_list"]
 
 
+def unknown_role(sets):
+    sets["claims"][0]["role_list"] = ["tool"]
+
+
 @pytest.mark.parametrize(
     "breakage",
     [
@@ -101,6 +112,7 @@ def no_selector(sets):
         duplicate_name,
         assistant_roles,
         no_selector,
+        unknown_role,
     ],
 )
 def test_the_lint_fails_a_broken_file(breakage):
