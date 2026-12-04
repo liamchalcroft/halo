@@ -142,8 +142,8 @@ def train(
     wandb: bool,
 ) -> dict:
     logging.basicConfig(level=logging.INFO, format="[launcher] %(message)s")
-    for entry in ("runs/scratch", f"runs/{run_name}", "cache/hf"):
-        pathlib.Path(MOUNTS_ROOT, entry).mkdir(parents=True, exist_ok=True)
+    for path in ("runs/scratch", f"runs/{run_name}", "cache/hf"):
+        pathlib.Path(MOUNTS_ROOT, path).mkdir(parents=True, exist_ok=True)
     for name in MOUNTS:
         expose_mount(f"{MOUNTS_ROOT}/{name}", f"/{name}")
     lock_host_for_cells()
