@@ -16,7 +16,7 @@ import modal
 logger = logging.getLogger(__name__)
 VOLUME = modal.Volume.from_name("halo-runs")
 image = modal.Image.debian_slim(python_version="3.12").pip_install(
-    "torch==2.6.0", "safetensors==0.5.3", extra_index_url="https://download.pytorch.org/whl/cpu"
+    "torch==2.6.0", "safetensors==0.5.3", "numpy==2.2.4", extra_index_url="https://download.pytorch.org/whl/cpu"
 )
 app = modal.App("halo-soup")
 
@@ -30,13 +30,13 @@ with image.imports():
 def soup(models: list[str], out: str) -> dict:
     sources = [pathlib.Path(model) for model in models]
     target = pathlib.Path(out)
-    if target.exists():
-        raise SystemExit(f"{target} exists: a soup never overwrites")
+    if target.exists() and any(target.iterdir()):
+        raise SystemExit(f"{target} holds files: a soup never overwrites")
     indexes = [json.loads((source / "model.safetensors.index.json").read_text()) for source in sources]
     weight_map = indexes[0]["weight_map"]
     if any(index["weight_map"] != weight_map for index in indexes[1:]):
         raise SystemExit("the models' shard layouts differ, so they do not share an architecture")
-    target.mkdir(parents=True)
+    target.mkdir(parents=True, exist_ok=True)
     changed = 0
     for shard in sorted(set(weight_map.values())):
         handles = [safe_open(str(source / shard), "pt") for source in sources]
