@@ -116,6 +116,7 @@ def final_play(tmp_path, monkeypatch):
         seen["argv"] = argv
         seal = eval_run.seal_path(tmp_path / "eval", "m")
         seen["sealed_before_eval"] = seal.exists()
+        seen["uploaded_before_eval"] = list(seen["uploads"])
         (tmp_path / "staging" / "t1").mkdir(parents=True)
         (tmp_path / "staging" / "t1" / "metrics.json").write_text("{}")
         return subprocess.CompletedProcess(argv, 1)
@@ -125,15 +126,29 @@ def final_play(tmp_path, monkeypatch):
     return seen
 
 
-def test_a_final_runs_seal_is_roots_claimed_before_the_eval_and_uploaded_when_it_fails(final_play, tmp_path):
+def test_a_final_runs_seal_is_roots_claimed_and_uploaded_before_the_eval_whatever_its_outcome(final_play, tmp_path):
     spec = {"eval_set": "/runs/eval-sets/test", "args": [], "final": True}
     assert hf_eval.play(spec, {"run_id": "t1", "model": "m", "mode": "tools"}, {}, hf_jobs.upload) == 1
     seal = eval_run.seal_path(tmp_path / "eval", "m")
     assert final_play["sealed_before_eval"] and f"--seal-claimed={seal}" in final_play["argv"]
-    assert final_play["uploads"] == [str(tmp_path / "eval" / "t1"), str(seal)]
+    assert final_play["uploaded_before_eval"] == [str(seal)]
+    assert final_play["uploads"] == [str(seal), str(tmp_path / "eval" / "t1")]
     assert (tmp_path / "eval" / "t1" / "metrics.json").exists()
     with pytest.raises(SystemExit, match="already had its final test run"):
         hf_eval.play(spec, {"run_id": "t2", "model": "m", "mode": "tools"}, {}, hf_jobs.upload)
+
+
+def test_a_seal_the_volume_refuses_stops_the_final_run_before_its_eval(final_play, monkeypatch):
+    """Another container's claim of the same model reached the volume first: the upload refuses to overwrite it."""
+
+    def refuse(path):
+        raise FileExistsError(path)
+
+    monkeypatch.setattr(hf_jobs, "upload", refuse)
+    spec = {"eval_set": "/runs/eval-sets/test", "args": [], "final": True}
+    with pytest.raises(FileExistsError):
+        hf_eval.play(spec, {"run_id": "t1", "model": "m", "mode": "tools"}, {}, hf_jobs.upload)
+    assert final_play["argv"] is None
 
 
 def test_an_eval_refuses_a_seal_claimed_for_another_run(tmp_path):
@@ -174,6 +189,14 @@ def test_a_final_eval_is_refused_for_a_model_whose_seal_is_on_the_volume(launche
     monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/") or "sealed" in path)
     with pytest.raises(SystemExit, match="final test run"):
         parse(hf_eval, ["--run", "t", "Qwen/Qwen3.5-4B", "tools", *EVAL_SET, "--final", "--dry-run"], monkeypatch)
+
+
+def test_a_final_launch_naming_one_model_twice_is_refused(launched, monkeypatch):
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/"))
+    runs = ["--run", "t", "Qwen/Qwen3.5-4B", "tools", "--run", "d", "Qwen/Qwen3.5-4B", "no_tools"]
+    with pytest.raises(SystemExit, match="one final test run"):
+        parse(hf_eval, [*runs, *EVAL_SET, "--final", "--dry-run"], monkeypatch)
+    parse(hf_eval, [*runs, *EVAL_SET, "--dry-run"], monkeypatch)
 
 
 def test_sft_runs_on_hopper_with_tilelang_and_one_gpu_per_rank(launched, monkeypatch):

@@ -1,9 +1,11 @@
 """The localiser eval (medimg.eval.eval_run) on Modal, one GPU container per run, under the same contract checks as
 medimg.eval.hf_eval and with the same boundary: the eval reads halo-runs and halo-brain-data read-only and writes only
 the container's own disk (its outputs, a final run's seal, staging, caches), and the launcher uploads what play
-publishes, the run's directory and the seal, never overwriting a file on the volume:
+publishes, the seal before the eval and the run's directory after it, never overwriting a file on the volume, so a
+second claim of a model's final run stops before its first episode:
     modal run medimg/eval/modal_eval.py --eval-set /runs/eval-sets/brain_v3b-dev-300 \\
-        --run s2-tools /runs/<run>/merged tools --run s2-direct /runs/<run>/merged no_tools [--gpu H200]
+        --run s2-tools /runs/<run>/merged tools --run s2-direct /runs/<run>/merged no_tools [--gpu H200] \\
+        [--max-containers 8]
 """
 
 import argparse
@@ -74,6 +76,7 @@ def main(*arglist: str) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     hf_eval.add_eval_arguments(parser)
     parser.add_argument("--gpu", default="H200")
+    parser.add_argument("--max-containers", type=int, default=8, help="GPU containers at once")
     args = parser.parse_args(arglist)
     if args.sandbox == "local":
         raise SystemExit("--sandbox local runs cells as root beside the launcher's Modal identity: use confined")
@@ -83,7 +86,9 @@ def main(*arglist: str) -> None:
     codes = dict(
         zip(
             (run["run_id"] for run in spec["runs"]),
-            evaluate.with_options(gpu=args.gpu).starmap([(spec, run) for run in spec["runs"]]),
+            evaluate.with_options(gpu=args.gpu, max_containers=args.max_containers).starmap(
+                [(spec, run) for run in spec["runs"]]
+            ),
             strict=True,
         )
     )

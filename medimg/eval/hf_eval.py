@@ -81,21 +81,20 @@ def publish(staging: pathlib.Path, dest: pathlib.Path) -> list[str]:
 
 
 def play(spec: dict, run: dict, env: dict[str, str], upload: Callable[[str], None]) -> int:
-    """One eval: root claims a final run's seal first and hands it to ``upload`` whatever the eval's outcome; the run's
-    regular files go from staging to eval_run.OUT_ROOT, then to ``upload``. Returns the eval's exit code."""
+    """One eval: root claims a final run's seal and hands it to ``upload`` before any episode, so the claim is spent
+    whatever the eval's outcome; the run's regular files go from staging to eval_run.OUT_ROOT, then to ``upload``.
+    Returns the eval's exit code."""
     out_root = pathlib.Path(eval_run.OUT_ROOT)
     seal = eval_run.seal(out_root, run["model"], run["run_id"]) if spec["final"] else None
-    try:
-        argv = _eval_argv(spec, run, seal)
-        logger.info("eval: %s", " ".join(argv))
-        code = subprocess.run(argv, env=env, cwd="/workspace").returncode
-        staged = pathlib.Path(STAGING, run["run_id"])
-        if staged.is_dir() and not staged.is_symlink():
-            publish(staged, out_root / run["run_id"])
-            upload(str(out_root / run["run_id"]))
-    finally:
-        if seal:
-            upload(str(seal))
+    if seal:
+        upload(str(seal))
+    argv = _eval_argv(spec, run, seal)
+    logger.info("eval: %s", " ".join(argv))
+    code = subprocess.run(argv, env=env, cwd="/workspace").returncode
+    staged = pathlib.Path(STAGING, run["run_id"])
+    if staged.is_dir() and not staged.is_symlink():
+        publish(staged, out_root / run["run_id"])
+        upload(str(out_root / run["run_id"]))
     return code
 
 
@@ -131,6 +130,8 @@ def build_spec(args: argparse.Namespace) -> dict:
     runs = [{"run_id": run_id, "model": model, "mode": mode} for run_id, model, mode in args.run]
     if len({run["run_id"] for run in runs}) != len(runs):
         raise SystemExit("every --run needs its own run id")
+    if args.final and len({run["model"] for run in runs}) != len(runs):
+        raise SystemExit("a model gets one final test run: name each model in one --run")
     unknown = sorted({run["mode"] for run in runs} - set(MODES))
     if unknown:
         raise SystemExit(f"unknown mode {unknown}: one of {sorted(MODES)}")
