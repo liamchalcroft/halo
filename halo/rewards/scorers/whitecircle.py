@@ -73,8 +73,13 @@ def _resend_delay(resend: int) -> float:
 async def _reserve(events: int, per_second: int) -> None:
     """Waits for the first clock second in which this host's White Circle requests have sent at most ``per_second -
     events`` events, and counts ``events`` in it. Every process on the host shares the count through a locked file, so
-    the scorers of all ranks and actors keep to one budget; a second is never reserved past its send cutoff."""
-    with open(os.path.join(tempfile.gettempdir(), _BUDGET_FILE), "a+") as budget:
+    the scorers of all ranks and actors keep to one budget; a second is never reserved past its send cutoff. Raises
+    when another user owns the file, whose count could hold every request back."""
+    path = os.path.join(tempfile.gettempdir(), _BUDGET_FILE)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as budget:
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise PermissionError(f"the White Circle event budget {path} belongs to another user; remove it")
         fcntl.flock(budget, fcntl.LOCK_EX)
         budget.seek(0)
         window, used = map(int, budget.read().split() or (0, 0))

@@ -916,6 +916,22 @@ def test_the_host_budget_is_shared_by_every_process(tmp_path):
     assert all(t % 1 < 0.6 for t in sends)
 
 
+def test_a_budget_file_that_is_a_link_or_another_users_is_refused(host_clock, tmp_path, monkeypatch):
+    """A planted link is never followed and another user's count is never trusted, either of which could hold every
+    request back or overwrite a file."""
+    target = tmp_path / "target"
+    target.write_text("keep")
+    (tmp_path / whitecircle._BUDGET_FILE).symlink_to(target)
+    with pytest.raises(OSError):
+        asyncio.run(whitecircle._reserve(1, 4))
+    assert target.read_text() == "keep"
+
+    (tmp_path / whitecircle._BUDGET_FILE).unlink()
+    monkeypatch.setattr(whitecircle.os, "geteuid", lambda: os.getuid() + 1)
+    with pytest.raises(PermissionError, match="another user"):
+        asyncio.run(whitecircle._reserve(1, 4))
+
+
 def test_events_per_second_is_a_positive_count():
     with pytest.raises(ValueError, match="events_per_second"):
         WhiteCircleTerm(name="policy", environment_id="env_test", events_per_second=0)
