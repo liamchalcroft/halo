@@ -129,8 +129,10 @@ def submit(args: argparse.Namespace) -> None:
     unknown = sorted({run["mode"] for run in runs} - set(MODES))
     if unknown:
         raise SystemExit(f"unknown mode {unknown}: one of {sorted(MODES)}")
-    if (args.limit or args.seeds) and not args.exploratory:
-        raise SystemExit("--limit and --seeds leave the contract: pass --exploratory to label the runs so")
+    if (args.limit or args.seeds or args.temperature is not None) and not args.exploratory:
+        raise SystemExit(
+            "--limit, --seeds and --temperature leave the contract: pass --exploratory to label the runs so"
+        )
     terms = contract.load()
     if not args.exploratory:
         for mode in sorted({run["mode"] for run in runs}):
@@ -156,6 +158,7 @@ def submit(args: argparse.Namespace) -> None:
     passed = [f"--concurrency={args.concurrency}", f"--sandbox={args.sandbox}"]
     passed += ["--final"] * args.final + ["--exploratory"] * args.exploratory
     passed += [f"--limit={args.limit}"] * bool(args.limit) + [f"--seeds={args.seeds}"] * bool(args.seeds)
+    passed += [f"--temperature={args.temperature}"] * (args.temperature is not None)
     spec = {
         "runs": runs,
         "eval_set": args.eval_set,
@@ -190,6 +193,7 @@ def main() -> None:
     parser.add_argument("--exploratory", action="store_true")
     parser.add_argument("--limit", type=int, default=0, help="exploratory only")
     parser.add_argument("--seeds", default="", help="exploratory only")
+    parser.add_argument("--temperature", type=float, help="exploratory only (default: the contract's)")
     parser.add_argument("--flavor", default="h200")
     parser.add_argument("--timeout", default="3h", help="HF Jobs timeout (e.g. 90m, 3h)")
     parser.add_argument("--dry-run", action="store_true", help="print the job spec and commands, submit nothing")

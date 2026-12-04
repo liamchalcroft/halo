@@ -143,6 +143,16 @@ def test_an_eval_refuses_a_seal_claimed_for_another_run(tmp_path):
         eval_run.require_seal(seal, "m", "t2")
 
 
+def test_an_exploratory_eval_passes_its_seeds_and_temperature_to_every_run(launched, monkeypatch):
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/"))
+    argv = [*EVAL_RUNS, *EVAL_SET, "--exploratory", "--seeds", "0,1", "--temperature", "1.0", "--dry-run"]
+    parse(hf_eval, argv, monkeypatch)
+    spec = job_spec(hf_command(launched)[0])
+    assert spec["args"][-3:] == ["--exploratory", "--seeds=0,1", "--temperature=1.0"]
+    argv = hf_eval._eval_argv(spec, spec["runs"][0], None)
+    assert argv[argv.index("--temperature=1.0") - 1] == "--seeds=0,1"
+
+
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
@@ -150,6 +160,7 @@ def test_an_eval_refuses_a_seal_claimed_for_another_run(tmp_path):
         (["--run", "a", "m", "agentic"], "unknown mode"),
         (["--run", "a", "m", "tools", "--limit", "10"], "--exploratory"),
         (["--run", "a", "m", "tools", "--seeds", "0"], "--exploratory"),
+        (["--run", "a", "m", "tools", "--temperature", "1.0"], "--exploratory"),
         (["--run", "a", "m", "tools", "--sandbox", "local"], "sandbox"),
     ],
 )
