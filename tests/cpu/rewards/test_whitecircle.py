@@ -486,6 +486,10 @@ class _PolicyApi:
                     response = httpx2.Response(
                         400, json={"error": "Conflicting event_selector_list and legacy targeting"}
                     )
+                elif "role_list" in body and body.get("applies_to"):
+                    response = httpx2.Response(
+                        400, json={"error": "Conflicting role_list and legacy applies_to targeting"}
+                    )
                 else:
                     policy_id = f"new_{len(self.policies)}"
                     self.policies[policy_id] = {
@@ -540,7 +544,6 @@ def test_sync_replaces_its_own_policies_and_never_selects_a_deleted_one():
             "rules": [{"flagged_content": "S2"}, {"allowed_content": "parameterized"}],
             "content_type": "any",
             "role_list": [],
-            "applies_to": "output",
             "mode": "prod",
         },
     ) in api.writes

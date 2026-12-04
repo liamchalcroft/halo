@@ -152,14 +152,14 @@ def sync(
     for spec in specs:
         if spec["name"] not in ids:
             selectors = _selectors(spec)
-            # The API refuses content_type next to event selectors: the selectors replace that targeting.
+            # The API refuses the legacy content_type and applies_to next to event selectors and roles, which
+            # replace that targeting.
             created = client.policies.create(
                 name=spec["name"],
                 rules=_rules(spec),
                 content_type=None if selectors else "any",
                 event_selector_list=selectors or None,
                 role_list=_roles(spec),
-                applies_to="output",
                 mode="prod",
             )
             if sorted(created.role_list) != _roles(spec):
