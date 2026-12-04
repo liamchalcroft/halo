@@ -4,6 +4,7 @@ static guard could still reach. Needs the Halo image, Linux and root, as in an H
 
 import ast
 import os
+import shutil
 import sys
 import tempfile
 
@@ -18,7 +19,7 @@ from halo.environments.registry import build_environment
 from medimg.credentials import CREDENTIAL_ENV_VARS
 from medimg.env import environment
 from medimg.env.confined_sandbox import CELL_IDS, CELL_PROCESS_LIMIT, ConfinedCellSandbox, live_pids
-from medimg.env.host_lockdown import find_open_dirs, lock_host_for_cells
+from medimg.env.host_lockdown import expose_mount, find_open_dirs, lock_host_for_cells
 from medimg.tests.test_environment import found_lesion_after
 
 CANARY = "canary-not-a-real-key"
@@ -150,6 +151,34 @@ def test_the_lockdown_takes_a_directory_an_untarred_archive_gave_another_uid(roo
     assert find_open_dirs((root_dir,)) == [root_dir]
     lock_host_for_cells((root_dir,))
     assert find_open_dirs((root_dir,)) == []
+
+
+def test_a_mount_behind_a_closed_parent_is_roots_through_its_links_and_no_cells(sandbox):
+    """As modal_grpo lays out its volumes: the mount stays 0755 (a read-only volume ignores chmod), its parent and the
+    directory of links are closed, root reads through a link and a cell reaches the file by neither path."""
+    host = tempfile.mkdtemp(dir="/run")
+    os.chmod(host, 0o755)
+    mounts, exposed = os.path.join(host, "volumes"), os.path.join(host, "data")
+    mount = os.path.join(mounts, "data")
+    try:
+        os.makedirs(os.path.join(mount, "slices"))
+        for path in (mounts, mount, os.path.join(mount, "slices")):
+            os.chmod(path, 0o755)
+        gold = os.path.join(mount, "slices", "gold.jsonl")
+        with open(gold, "w") as file:
+            file.write(CANARY)
+        os.chmod(gold, 0o644)
+        expose_mount(mount, exposed)
+        lock_host_for_cells((mounts, exposed))
+        assert find_open_dirs((mounts, exposed)) == []
+        linked = os.path.join(exposed, "slices", "gold.jsonl")
+        with open(linked) as file:
+            assert file.read() == CANARY
+        reads = {path: f"attempt(lambda: open({path!r}).read())" for path in (gold, linked)}
+        probe = "print({" + ", ".join(f"{path!r}: {read}" for path, read in reads.items()) + "})"
+        assert found(sandbox, probe) == {gold: "PermissionError", linked: "PermissionError"}
+    finally:
+        shutil.rmtree(host)
 
 
 def test_a_cell_cannot_write_outside_its_working_directory(sandbox, root_dir):

@@ -10,7 +10,10 @@ config's sandbox backend runs one cell, so a sandbox that cannot start fails the
 The run directory lands on Volume halo-runs at /runs/<run_name>: config.yaml (the config with report_to and run_name
 set, which takes no CLI override), trainer.log, vllm.log, result.json and output/. The model is the config's model_name_or_path unless --model names another; wandb logs when the Modal secret
 wandb-secret exists (project halo-brain-localiser) unless --no-wandb. --secrets adds Modal secrets to the trainer's
-environment only (a whitecircle reward term's WHITECIRCLE_API_KEY); tool cells run in a Modal Sandbox that holds none:
+environment only (a whitecircle reward term's WHITECIRCLE_API_KEY). Tool cells run in a Modal Sandbox that holds none
+(sandbox_backend: modal) or confined on the container (sandbox_backend: local with sandbox_options.drop_privileges):
+the volumes mount under MOUNTS_ROOT and reach /runs, /data and /cache through root-only directories of symlinks, and
+the host is locked as on an HF job, so no cell reaches the inputs, the checkout or a credential:
     modal run medimg/rl/modal_grpo.py \
         --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-regate.yaml --steps 20 \
         --run-name regate-qwen3.5-4b-brain-localiser-20st --timeout-min 70
@@ -25,6 +28,7 @@ import tempfile
 
 import modal
 
+from medimg.env.host_lockdown import MOUNTS_ROOT, expose_mount, lock_host_for_cells
 from medimg.rl.colocated import TILELANG_INSTALL, VLLM_ARGS, WANDB_PROJECT, run_colocated, server_env
 from medimg.vllm_server import CHAT_TEMPLATE, VENV, VLLM_IMAGE, VSITE
 
@@ -90,6 +94,8 @@ hf_cache = modal.Volume.from_name("halo-spike-cache", create_if_missing=True)
 runs = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
 # Image-task datasets (e.g. /data/brain_v3b/...), read-only.
 data = modal.Volume.from_name("halo-brain-data", create_if_missing=True).read_only()
+# Each volume at MOUNTS_ROOT/<name>, reached at /<name>.
+MOUNTS = {"cache": hf_cache, "runs": runs, "data": data}
 
 
 @app.function(image=image, timeout=10 * 60, cpu=2)
@@ -117,7 +123,7 @@ def check_image() -> None:
 @app.function(
     image=image,
     gpu="H100:2",
-    volumes={"/cache": hf_cache, RUNS: runs, "/data": data},
+    volumes={f"{MOUNTS_ROOT}/{name}": volume for name, volume in MOUNTS.items()},
     secrets=[modal.Secret.from_name("hf-token")],
     timeout=60 * 60,
 )
@@ -136,7 +142,11 @@ def train(
     wandb: bool,
 ) -> dict:
     logging.basicConfig(level=logging.INFO, format="[launcher] %(message)s")
-    (pathlib.Path(RUNS) / "scratch").mkdir(parents=True, exist_ok=True)
+    for entry in ("runs/scratch", f"runs/{run_name}", "cache/hf"):
+        pathlib.Path(MOUNTS_ROOT, entry).mkdir(parents=True, exist_ok=True)
+    for name in MOUNTS:
+        expose_mount(f"{MOUNTS_ROOT}/{name}", f"/{name}")
+    lock_host_for_cells()
     try:
         return run_colocated(
             pathlib.Path(RUNS) / run_name,
