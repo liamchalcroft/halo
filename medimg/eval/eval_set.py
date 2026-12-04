@@ -1,7 +1,7 @@
 """The localiser eval's input: a self-contained eval set (``eval_set.json``, ``rows.jsonl`` and the slices under
 ``images/``), built from a brain_v3b or NOVA manifest, read from a local directory or a public Hub dataset, and placed
-against the frozen splits: brain_v3b dev (selection), brain_v3b test (sealed) or external (NOVA, fresh items).
-Standard library only.
+against the frozen splits: brain_v3b dev (selection), brain_v3b test (sealed), external (NOVA, fresh items) or
+synthetic (forged IXI-train slices, exploratory runs only). Standard library only.
 
     python3 -m medimg.eval.eval_set brain_v3b --manifest <manifest.jsonl> --slices <slices dir> --split dev \
         --images medimg/eval/splits/brain_v3b_dev300_images.txt --out <dir>
@@ -26,7 +26,9 @@ ROWS = "rows.jsonl"
 META = "eval_set.json"
 # The prompt of the localiser's training rows, and NOVA's, whose sequence is only in a caption the eval never shows.
 NOVA_PROMPT = "A brain MRI slice. Find every focal lesion and give its bounding box."
-SPLIT_KINDS = ("dev", "test", "external")
+SPLIT_KINDS = ("dev", "test", "external", "synthetic")
+# The row field that marks a forged slice (its program and render provenance).
+FORGERY_FIELD = "forgery"
 
 
 def brain_prompt(sequence: str) -> str:
@@ -37,11 +39,8 @@ def prompt(row: dict[str, Any]) -> str:
     return brain_prompt(row["sequence"]) if row["sequence"] else NOVA_PROMPT
 
 
-def _write(out: pathlib.Path, name: str, source: str, rows: list[dict[str, Any]], images: dict[str, pathlib.Path]):
-    out.mkdir(parents=True, exist_ok=False)
-    for relative, path in images.items():
-        (out / relative).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, out / relative)
+def write_rows(out: pathlib.Path, name: str, source: str, rows: list[dict[str, Any]]) -> None:
+    """The set's rows and its metadata (with the rows' sha256) into ``out``, which already holds its images."""
     text = "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows)
     (out / ROWS).write_text(text)
     meta = {
@@ -52,6 +51,14 @@ def _write(out: pathlib.Path, name: str, source: str, rows: list[dict[str, Any]]
         "rows_sha256": hashlib.sha256(text.encode()).hexdigest(),
     }
     (out / META).write_text(json.dumps(meta, indent=1) + "\n")
+
+
+def _write(out: pathlib.Path, name: str, source: str, rows: list[dict[str, Any]], images: dict[str, pathlib.Path]):
+    out.mkdir(parents=True, exist_ok=False)
+    for relative, path in images.items():
+        (out / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, out / relative)
+    write_rows(out, name, source, rows)
 
 
 def build_brain_v3b(
@@ -124,10 +131,19 @@ def load(directory: pathlib.Path) -> tuple[dict[str, Any], list[dict[str, Any]]]
 
 
 def split_kind(terms: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[str, list[str]]:
-    """Where ``rows`` stand against the frozen splits, and how a dev set differs from the frozen dev images. Raises
-    on a set that mixes brain_v3b test patients with others."""
+    """Where ``rows`` stand against the frozen splits, and how the set differs from the contract: a dev set from the
+    frozen dev images, a synthetic set always (so it runs only as exploratory). Raises on a set that mixes brain_v3b
+    test patients with others, forged slices with real ones, or forged slices of a dev or test patient."""
     splits = terms["splits"]
     cases = {row["case"] for row in rows}
+    forged = sum(FORGERY_FIELD in row for row in rows)
+    if forged:
+        if forged != len(rows):
+            raise SystemExit(f"the eval set mixes {forged} forged slices with {len(rows) - forged} real ones")
+        held = cases & set(contract.read_ids(splits["test_patients"]) + contract.read_ids(splits["dev_patients"]))
+        if held:
+            raise SystemExit(f"forged slices of brain_v3b dev or test patients: {sorted(held)}")
+        return "synthetic", ["eval set: synthetic (forged IXI-train slices), exploratory only"]
     test = cases & set(contract.read_ids(splits["test_patients"]))
     if test:
         if test != cases:
