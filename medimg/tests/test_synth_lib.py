@@ -4,23 +4,7 @@ from scipy import ndimage
 
 from medimg.env import synth_lib
 from medimg.env.synth_lib import Anatomy, Forgery, assess_validity
-from medimg.tests.brains import synthetic_brain
-
-SIZE = 480
-YS, XS = np.mgrid[0:SIZE, 0:SIZE].astype(float)
-# The synthetic head's normalised radius: its textured interior (the brain) lies inside 0.85, its bright rim outside.
-HEAD_RADIUS = ((XS - 240) / (0.31 * SIZE)) ** 2 + ((YS - 240) / (0.4 * SIZE)) ** 2
-# Two lateral ventricles, 12 percent of the brain: a lesion drawn anywhere in the brain often lands in one.
-VENTRICLES = np.logical_or.reduce([((XS - x) / 25) ** 2 + ((YS - 230) / 60) ** 2 < 1 for x in (195, 285)])
-
-
-def with_ventricles(level: int) -> np.ndarray:
-    """The synthetic brain dimmed to 70 percent, so its tissue (0.55 of full scale before dimming, SD near 0.08) has
-    headroom for a bright lesion below TARGET_RANGE's ceiling, as real slices do; its ventricles filled at ``level``
-    with the tissue's noise: dark CSF for a T1 slice, bright for a T2."""
-    noise = np.random.default_rng(1).normal(0.0, 5.0, (SIZE, SIZE))
-    base = synthetic_brain(noise=0.03) * 0.7
-    return np.clip(np.where(VENTRICLES, level + noise, base), 0, 255).astype(np.uint8)
+from medimg.tests.brains import HEAD_RADIUS, SIZE, VENTRICLES, XS, YS, with_ventricles
 
 
 @pytest.fixture(scope="module")
@@ -393,3 +377,62 @@ def test_ring_contrast_is_read_from_its_rim_and_core_apart(image, brain):
         assert verdict.lesions[0].cnr > whole.lesions[0].cnr + 0.8, seed
         whole_failures += "low_cnr" in codes(whole)
     assert whole_failures >= 4
+
+
+def test_ring_whose_core_alone_clears_the_gate_is_refused_for_its_faint_rim(image, brain):
+    """A dark rim at the rendered floor around a bright core: the core passes MIN_CNR, but the rim, pulled toward the
+    core by the feather, stays under MIN_RIM_CNR, so the render reads as a blob and the gate refuses it."""
+    for seed in range(4):
+        faint = gate(render(ring, image, brain, seed, rim_contrast=-1.6, core_contrast=5.0), brain)
+        assert codes(faint) == {"low_rim_cnr"}, (seed, faint.reason)
+        assert faint.lesions[0].cnr >= synth_lib.MIN_CNR > faint.lesions[0].rim_cnr
+        strong = gate(render(ring, image, brain, seed, rim_contrast=-5.0, core_contrast=3.0), brain)
+        assert strong.valid, (seed, strong.reason)
+        assert strong.lesions[0].rim_cnr >= synth_lib.MIN_RIM_CNR
+
+
+def test_a_lesion_without_a_core_has_no_rim_measure(image, brain):
+    assert gate(render(focal, image, brain, 0), brain).lesions[0].rim_cnr is None
+
+
+@pytest.mark.parametrize(("rim_contrast", "refused"), [(1.5, True), (-1.5, True), (1.6, False), (-1.6, False)])
+def test_ring_below_the_rim_contrast_floor_is_refused(image, brain, rim_contrast, refused):
+    if refused:
+        with pytest.raises(synth_lib.RenderError, match="rim contrast") as error:
+            render(ring, image, brain, 0, rim_contrast=rim_contrast)
+        assert error.value.code == "ring_too_shallow"
+    else:
+        assert len(render(ring, image, brain, 0, rim_contrast=rim_contrast).boxes) == 1
+
+
+@pytest.mark.parametrize(
+    ("contrast", "refused"), [(1.7, True), (-1.7, True), (2.6, True), (1.8, False), (-2.5, False)]
+)
+def test_subtle_patch_outside_its_contrast_range_is_refused(image, brain, contrast, refused):
+    if refused:
+        with pytest.raises(synth_lib.RenderError, match="subtle patch") as error:
+            render(subtle, image, brain, 0, contrast=contrast)
+        assert error.value.code == "subtle_out_of_range"
+    else:
+        assert len(render(subtle, image, brain, 0, contrast=contrast).boxes) == 1
+
+
+def test_a_lesion_with_a_box_of_five_percent_of_the_frame_fits_the_area_ceiling(image):
+    """A lesion near NOVA's median box (5 percent of the 480 x 480 frame) covers about 15 percent of this brain: inside
+    MAX_AREA_FRACTION, so the gate accepts it."""
+    inside = HEAD_RADIUS < 0.85
+    tissue = Anatomy(inside, inside, inside & (XS < 240))
+    forgery = render(focal, image, tissue, 0, radius=56.0, elongation=1.0, irregularity=0.1, centre=(240.0, 240.0))
+    (x1, y1, x2, y2), verdict = forgery.boxes[0], gate(forgery, tissue)
+    assert (x2 - x1) * (y2 - y1) >= 0.05 * SIZE * SIZE
+    assert 0.12 < verdict.lesions[0].area_fraction <= synth_lib.MAX_AREA_FRACTION
+    assert verdict.valid, verdict.reason
+
+
+def test_a_lesion_is_drawn_inside_its_region(image, brain):
+    region = (XS >= 240) & (YS >= 300)
+    for primitive in (focal, ring, subtle, multifocal):
+        for seed in range(3):
+            forgery = primitive(image, brain, np.random.default_rng(seed), region=region)
+            for x1, y1, x2, y2 in forgery.boxes:
+                assert region[(y1 + y2) // 2, (x1 + x2) // 2], (primitive.__name__, seed)

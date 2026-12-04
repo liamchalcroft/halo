@@ -14,8 +14,16 @@ from scipy import ndimage
 from scipy.special import expit
 
 MIN_AREA_FRACTION = 0.0015
-MAX_AREA_FRACTION = 0.12
+# About 20k px of a median IXI brain (93k px): room for a lesion whose box reaches NOVA's median of 5 percent of the
+# 480 x 480 frame.
+MAX_AREA_FRACTION = 0.22
 MIN_CNR = 1.2
+# A ring's rim, rendered and as the gate measures it, stands this many tissue SDs off its surround, so a ring reads as a
+# ring and not as a blob whose core alone clears MIN_CNR.
+MIN_RIM_CONTRAST = 1.6
+MIN_RIM_CNR = 1.6
+# The contrast magnitudes (tissue SDs) a subtle patch is rendered at.
+SUBTLE_CONTRAST = (1.8, 2.5)
 BRAIN_MARGIN = 4
 # Central differences step a hard stamp's weight by 0.5 per pixel; a Gaussian feather of sigma s peaks at 0.4 / s.
 MAX_EDGE_SLOPE = 0.3
@@ -93,19 +101,32 @@ class Failure:
     detail: str
 
 
+class RenderError(ValueError):
+    """A lesion the slice cannot hold or a request outside a primitive's range, coded ``cannot_seat``, ``in_csf``,
+    ``no_ring_tissue``, ``no_mask``, ``ring_too_thin``, ``ring_too_shallow`` or ``subtle_out_of_range``."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+
+
 @dataclass(frozen=True)
 class LesionCheck:
+    """``rim_cnr`` is the CNR of a ring's rim alone, None for a lesion with no core."""
+
     area_fraction: float
     depth: float
     parenchyma_share: float
     cnr: float
     edge_slope: float
+    rim_cnr: float | None
 
 
 @dataclass(frozen=True)
 class Verdict:
     """``failures`` carries one entry per failed check, coded ``no_lesion``, ``outside_brain``, ``in_csf``,
-    ``too_small``, ``too_large``, ``low_cnr`` or ``hard_edge``; ``lesions`` the measured values per lesion."""
+    ``too_small``, ``too_large``, ``low_cnr``, ``low_rim_cnr`` or ``hard_edge``; ``lesions`` the measured values per
+    lesion."""
 
     failures: tuple[Failure, ...]
     lesions: tuple[LesionCheck, ...]
@@ -234,7 +255,9 @@ def _tissue_stats(x: np.ndarray, region: np.ndarray) -> tuple[float, float]:
 
 def _box(mask: np.ndarray) -> list[int]:
     if not mask.any():
-        raise ValueError("a lesion's weight never reaches MASK_WEIGHT: raise its radius or lower its feather")
+        raise RenderError(
+            "no_mask", "a lesion's weight never reaches MASK_WEIGHT: raise its radius or lower its feather"
+        )
     ys, xs = np.nonzero(mask)
     return [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
 
@@ -281,7 +304,7 @@ def _place(
 ) -> tuple[np.ndarray, np.ndarray]:
     """A blob and its feathered weight. ``centre`` (x, y) places it there unchecked; otherwise centres are drawn from
     parenchyma pixels in ``free`` at least ``reach`` + BRAIN_MARGIN deep in the brain and CENTRE_TISSUE_DEPTH *
-    ``radius`` from CSF, until a blob's mask lies PARENCHYMA_SHARE in parenchyma. Raises ValueError when no pixel
+    ``radius`` from CSF, until a blob's mask lies PARENCHYMA_SHARE in parenchyma. Raises RenderError when no pixel
     qualifies or PLACEMENT_ATTEMPTS draws all spill into CSF."""
     if centre is not None:
         blob = _blob(shape, (float(centre[1]), float(centre[0])), rng, radius, elongation, irregularity)
@@ -291,9 +314,10 @@ def _place(
     tissue_depth = ndimage.distance_transform_edt(anatomy.parenchyma)
     candidates = np.argwhere((depth >= reach + BRAIN_MARGIN) & (tissue_depth >= CENTRE_TISSUE_DEPTH * radius) & free)
     if len(candidates) == 0:
-        raise ValueError(
+        raise RenderError(
+            "cannot_seat",
             f"no parenchyma {CENTRE_TISSUE_DEPTH * radius:.0f} px from CSF and {reach + BRAIN_MARGIN:.0f} px deep in "
-            "the brain: lower the radius or pick a slice with more tissue"
+            "the brain: lower the radius or pick a slice with more tissue",
         )
     for _ in range(PLACEMENT_ATTEMPTS):
         y, x = candidates[rng.integers(len(candidates))]
@@ -301,10 +325,15 @@ def _place(
         weight = ndimage.gaussian_filter(blob.astype(float), feather)
         if _parenchyma_share(weight >= MASK_WEIGHT, anatomy) >= PARENCHYMA_SHARE:
             return blob, weight
-    raise ValueError(
+    raise RenderError(
+        "in_csf",
         f"every one of {PLACEMENT_ATTEMPTS} blobs of radius {radius:.0f} put over {1 - PARENCHYMA_SHARE:.0%} of its "
-        "mask in CSF: lower the radius or pick a slice with more tissue"
+        "mask in CSF: lower the radius or pick a slice with more tissue",
     )
+
+
+def _free(anatomy: Anatomy, region: np.ndarray | None) -> np.ndarray:
+    return anatomy.parenchyma if region is None else anatomy.parenchyma & region
 
 
 def _others(supports: np.ndarray, index: int) -> np.ndarray:
@@ -318,10 +347,14 @@ def _local_stats(canvas: np.ndarray, anatomy: Anatomy, weight: np.ndarray, occup
     shifts the mask's mean by one ring SD, and the slice's noise over the ring and the mask."""
     mask = weight >= MASK_WEIGHT
     if not mask.any():
-        raise ValueError("a lesion's weight never reaches MASK_WEIGHT: raise its radius or lower its feather")
+        raise RenderError(
+            "no_mask", "a lesion's weight never reaches MASK_WEIGHT: raise its radius or lower its feather"
+        )
     ring = _ring(mask, anatomy) & ~occupied
     if ring.sum() < MIN_RING_PIXELS:
-        raise ValueError(f"the ring around a lesion holds {int(ring.sum())} parenchyma pixels: place it deeper")
+        raise RenderError(
+            "no_ring_tissue", f"the ring around a lesion holds {int(ring.sum())} parenchyma pixels: place it deeper"
+        )
     mean, sd = _tissue_stats(canvas, ring)
     return mean, sd / float(weight[mask].mean()), _estimate_noise(canvas, ring | (mask & anatomy.brain))
 
@@ -375,13 +408,15 @@ def add_focal_lesion(
     opacity: float = 0.85,
     heterogeneity: float = 0.4,
     centre: tuple[float, float] | None = None,
+    region: np.ndarray | None = None,
 ) -> Forgery:
     """One irregular blob of equivalent radius ``radius`` px whose mean sits ``contrast`` tissue SDs from its ring's
     mean (negative darkens). ``opacity`` is the share of the underlying anatomy it replaces, ``heterogeneity`` the
-    SD (in tissue SDs) of its smooth internal variation. ``centre`` (x, y) overrides the drawn placement."""
+    SD (in tissue SDs) of its smooth internal variation. ``centre`` (x, y) overrides the drawn placement; ``region``
+    (a boolean mask) confines the drawn centre to it."""
     canvas = _to_float(image)
     blob, weight = _place(
-        canvas.shape, anatomy, rng, radius, elongation, irregularity, feather, anatomy.parenchyma, centre
+        canvas.shape, anatomy, rng, radius, elongation, irregularity, feather, _free(anatomy, region), centre
     )
     mean, step, noise = _local_stats(canvas, anatomy, weight, np.zeros_like(blob))
     target = (
@@ -407,21 +442,28 @@ def add_ring_lesion(
     opacity: float = 0.9,
     heterogeneity: float = 0.4,
     centre: tuple[float, float] | None = None,
+    region: np.ndarray | None = None,
 ) -> Forgery:
     """An enhancing rim at ``rim_contrast`` tissue SDs around a core at ``core_contrast`` (darker when negative, e.g.
     necrosis). The rim is ``rim_width`` px thick on average, its thickness varied by smooth noise of relative amplitude
     ``rim_irregularity`` (floored at 40 percent), and its step to the core softened over the feather; otherwise as
-    :func:`add_focal_lesion`."""
+    :func:`add_focal_lesion`. Raises RenderError for a rim under MIN_RIM_CONTRAST."""
+    if abs(rim_contrast) < MIN_RIM_CONTRAST:
+        raise RenderError(
+            "ring_too_shallow", f"rim contrast {rim_contrast} is under {MIN_RIM_CONTRAST} tissue SDs: raise it"
+        )
     canvas = _to_float(image)
     blob, weight = _place(
-        canvas.shape, anatomy, rng, radius, elongation, irregularity, feather, anatomy.parenchyma, centre
+        canvas.shape, anatomy, rng, radius, elongation, irregularity, feather, _free(anatomy, region), centre
     )
     thickness = rim_width * np.clip(
         1 + rim_irregularity * _unit_field(canvas.shape, rng, max(radius / 2, 1)), 0.4, None
     )
     core = ndimage.distance_transform_edt(blob) > thickness
     if not core.any():
-        raise ValueError(f"a rim {rim_width} px thick fills the whole blob of radius {radius}: thin the rim")
+        raise RenderError(
+            "ring_too_thin", f"a rim {rim_width} px thick fills the whole blob of radius {radius}: thin the rim"
+        )
     mean, step, noise = _local_stats(canvas, anatomy, weight, np.zeros_like(blob))
     levels = np.where(core, core_contrast, rim_contrast) * step / opacity
     target = mean + ndimage.gaussian_filter(levels, max(feather, 1.5))
@@ -442,12 +484,18 @@ def add_subtle_patch(
     feather: float = 4.0,
     heterogeneity: float = 0.3,
     centre: tuple[float, float] | None = None,
+    region: np.ndarray | None = None,
 ) -> Forgery:
     """A low-contrast patch: an additive shift of ``contrast`` tissue SDs, modulated by ``heterogeneity``, that
-    leaves the anatomy and its texture in place, with a wide feather."""
+    leaves the anatomy and its texture in place, with a wide feather. Raises RenderError for a contrast magnitude
+    outside SUBTLE_CONTRAST."""
+    if not SUBTLE_CONTRAST[0] <= abs(contrast) <= SUBTLE_CONTRAST[1]:
+        raise RenderError(
+            "subtle_out_of_range", f"a subtle patch's contrast magnitude lies in {SUBTLE_CONTRAST}, got {contrast}"
+        )
     canvas = _to_float(image)
     blob, weight = _place(
-        canvas.shape, anatomy, rng, radius, elongation, irregularity, feather, anatomy.parenchyma, centre
+        canvas.shape, anatomy, rng, radius, elongation, irregularity, feather, _free(anatomy, region), centre
     )
     _, step, _ = _local_stats(canvas, anatomy, weight, np.zeros_like(blob))
     shift = contrast * step * (1 + heterogeneity * _unit_field(canvas.shape, rng, max(radius / 3, 1)))
@@ -468,19 +516,20 @@ def add_multifocal(
     feather: float = 1.5,
     opacity: float = 0.85,
     heterogeneity: float = 0.3,
+    region: np.ndarray | None = None,
 ) -> Forgery:
     """``count`` small focal lesions, radii drawn from ``radius_range``, each box at least MULTIFOCAL_GAP px clear of
-    the others'. Raises ValueError when PLACEMENT_ATTEMPTS draws cannot seat them all."""
+    the others' and each centre in ``region`` where given. Raises RenderError when PLACEMENT_ATTEMPTS draws cannot
+    seat them all."""
     canvas = _to_float(image)
     weights: list[np.ndarray] = []
     taken = np.zeros_like(anatomy.brain)
+    free = _free(anatomy, region)
     for _ in range(PLACEMENT_ATTEMPTS):
         if len(weights) == count:
             break
         radius = rng.uniform(*radius_range)
-        _, weight = _place(
-            canvas.shape, anatomy, rng, radius, elongation, irregularity, feather, anatomy.parenchyma & ~taken, None
-        )
+        _, weight = _place(canvas.shape, anatomy, rng, radius, elongation, irregularity, feather, free & ~taken, None)
         x1, y1, x2, y2 = _box(weight >= MASK_WEIGHT)
         footprint = np.zeros_like(taken)
         footprint[
@@ -499,8 +548,9 @@ def add_multifocal(
         weights.append(weight)
         taken |= footprint | (weight >= SUPPORT_WEIGHT)
     if len(weights) < count:
-        raise ValueError(
-            f"seated {len(weights)} of {count} lesions in {PLACEMENT_ATTEMPTS} draws: lower count or radii"
+        raise RenderError(
+            "cannot_seat",
+            f"seated {len(weights)} of {count} lesions in {PLACEMENT_ATTEMPTS} draws: lower count or radii",
         )
     return _finish(canvas, anatomy, rng, weights, [np.full(taken.shape, BODY)] * len(weights))
 
@@ -539,7 +589,10 @@ def apply_edema_halo(
         mask = weight >= MASK_WEIGHT
         ring = _ring(mask, anatomy) & ~_others(supports, index)
         if ring.sum() < MIN_RING_PIXELS:
-            raise ValueError(f"the ring around a lesion holds {int(ring.sum())} parenchyma pixels: place it deeper")
+            raise RenderError(
+                "no_ring_tissue",
+                f"the ring around a lesion holds {int(ring.sum())} parenchyma pixels: place it deeper",
+            )
         _, sd = _tissue_stats(canvas, ring)
         reach = width * np.clip(1 + irregularity * _unit_field(canvas.shape, rng, width), 0.3, None)
         halo = expit((reach - ndimage.distance_transform_edt(~mask)) / max(width / 4, 1.5))
@@ -561,8 +614,8 @@ def assess_validity(image: np.ndarray, anatomy: Anatomy, weights: np.ndarray, pa
     PARENCHYMA_SHARE in parenchyma; each mask covers MIN_AREA_FRACTION to MAX_AREA_FRACTION of the brain and all of
     them together at most MAX_AREA_FRACTION; the mean of one of the mask's parts (each of at least MIN_RING_PIXELS)
     differs from the parenchyma ring's (other lesions excluded) by at least MIN_CNR ring SDs on the quantised image,
-    so a bright rim around a dark core, or a lesion inside fainter edema, is not averaged away; no weight changes
-    faster than MAX_EDGE_SLOPE per pixel."""
+    so a bright rim around a dark core, or a lesion inside fainter edema, is not averaged away; a ring's rim on its own
+    reaches MIN_RIM_CNR; no weight changes faster than MAX_EDGE_SLOPE per pixel."""
     x = image.astype(float)
     brain_area = float(anatomy.brain.sum())
     depth = ndimage.distance_transform_edt(anatomy.brain)
@@ -577,15 +630,17 @@ def assess_validity(image: np.ndarray, anatomy: Anatomy, weights: np.ndarray, pa
         lesion_depth = float(depth[support].min()) if support.any() else 0.0
         share = _parenchyma_share(mask, anatomy)
         ring = _ring(mask, anatomy) & ~_others(supports, index)
-        regions = [mask & (part == label) for label in np.unique(part[mask])]
-        regions = [region for region in regions if region.sum() >= MIN_RING_PIXELS]
-        if ring.sum() >= MIN_RING_PIXELS and regions:
-            step = max(abs(float(x[region].mean()) - float(x[ring].mean())) for region in regions)
-            cnr = step / max(float(x[ring].std()), MIN_RING_STD)
-        else:
-            cnr = 0.0
+        cnrs = {}
+        if ring.sum() >= MIN_RING_PIXELS:
+            sd = max(float(x[ring].std()), MIN_RING_STD)
+            for label in np.unique(part[mask]):
+                region = mask & (part == label)
+                if region.sum() >= MIN_RING_PIXELS:
+                    cnrs[int(label)] = abs(float(x[region].mean()) - float(x[ring].mean())) / sd
+        cnr = max(cnrs.values(), default=0.0)
+        rim_cnr = cnrs.get(BODY, 0.0) if (part[mask] == CORE).any() else None
         slope = float(np.hypot(*np.gradient(weight.astype(float))).max())
-        checks.append(LesionCheck(area, lesion_depth, share, cnr, slope))
+        checks.append(LesionCheck(area, lesion_depth, share, cnr, slope, rim_cnr))
         if lesion_depth < BRAIN_MARGIN:
             failures.append(Failure(index, "outside_brain", f"support {lesion_depth:.1f} px deep < {BRAIN_MARGIN}"))
         if share < PARENCHYMA_SHARE:
@@ -598,6 +653,8 @@ def assess_validity(image: np.ndarray, anatomy: Anatomy, weights: np.ndarray, pa
             failures.append(Failure(index, "too_large", f"area {area:.2%} of brain > {MAX_AREA_FRACTION:.0%}"))
         if cnr < MIN_CNR:
             failures.append(Failure(index, "low_cnr", f"CNR {cnr:.2f} < {MIN_CNR} over {int(ring.sum())} ring px"))
+        if rim_cnr is not None and rim_cnr < MIN_RIM_CNR:
+            failures.append(Failure(index, "low_rim_cnr", f"rim CNR {rim_cnr:.2f} < {MIN_RIM_CNR}"))
         if slope > MAX_EDGE_SLOPE:
             failures.append(Failure(index, "hard_edge", f"weight slope {slope:.2f}/px > {MAX_EDGE_SLOPE}"))
     total = float(np.any(weights >= MASK_WEIGHT, axis=0).sum()) / brain_area if len(weights) else 0.0

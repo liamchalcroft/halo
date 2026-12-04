@@ -1,9 +1,17 @@
 """Synthetic brain slices for the localiser tests: a mirror-symmetric head (bright rim, textured interior, dark
-midline) about a known, optionally tilted axis, with bright square lesions where asked."""
+midline) about a known, optionally tilted axis, with bright square lesions where asked, and the same head dimmed with
+two lateral ventricles for the Forger's tests."""
 
 import math
 
 import numpy as np
+
+SIZE = 480
+YS, XS = np.mgrid[0:SIZE, 0:SIZE].astype(float)
+# The synthetic head's normalised radius: its textured interior (the brain) lies inside 0.85, its bright rim outside.
+HEAD_RADIUS = ((XS - 240) / (0.31 * SIZE)) ** 2 + ((YS - 240) / (0.4 * SIZE)) ** 2
+# Two lateral ventricles, 12 percent of the brain: a lesion drawn anywhere in the brain often lands in one.
+VENTRICLES = np.logical_or.reduce([((XS - x) / 25) ** 2 + ((YS - 230) / 60) ** 2 < 1 for x in (195, 285)])
 
 
 def synthetic_brain(
@@ -30,3 +38,12 @@ def synthetic_brain(
         image[y1:y2, x1:x2] = lesion_intensity
     image += np.where(radius < 1, np.random.default_rng(0).normal(0.0, noise, image.shape), 0.0)
     return np.clip(image * 255, 0, 255).astype(np.uint8)
+
+
+def with_ventricles(level: int) -> np.ndarray:
+    """The synthetic brain dimmed to 70 percent, so its tissue (0.55 of full scale before dimming, SD near 0.08) has
+    headroom for a bright lesion below TARGET_RANGE's ceiling, as real slices do; its ventricles filled at ``level``
+    with the tissue's noise: dark CSF for a T1 slice, bright for a T2."""
+    noise = np.random.default_rng(1).normal(0.0, 5.0, (SIZE, SIZE))
+    base = synthetic_brain(noise=0.03) * 0.7
+    return np.clip(np.where(VENTRICLES, level + noise, base), 0, 255).astype(np.uint8)
