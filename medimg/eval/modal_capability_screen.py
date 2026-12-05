@@ -39,7 +39,9 @@ with image.imports():
     from medimg.env.host_lockdown import expose_mount
 
 
-@app.function(image=image, volumes={f"{MOUNTS_ROOT}/runs": runs.read_only()}, timeout=3 * 3600)
+@app.function(
+    image=image, volumes={f"{MOUNTS_ROOT}/runs": runs.read_only()}, timeout=3 * 3600, single_use_containers=True
+)
 def screen(model: str, run_id: str, limit: int, seed: int) -> dict:
     """One model's screen on this container; returns its records, summary and server log."""
     logging.basicConfig(level=logging.INFO, format="[screen] %(asctime)s %(message)s", force=True)

@@ -45,7 +45,8 @@ def _upload(path: str) -> None:
             batch.put_file(str(local), remote)
 
 
-@app.function(image=image, volumes=VOLUMES, timeout=4 * 3600)
+# One run per container: each sets up /runs and /data and locks the host for its own cells.
+@app.function(image=image, volumes=VOLUMES, timeout=4 * 3600, single_use_containers=True)
 def evaluate(spec: dict, run: dict) -> int:
     """One run of ``spec`` on this container; returns the eval's exit code."""
     logging.basicConfig(level=logging.INFO, format="[launcher] %(asctime)s %(message)s", force=True)
@@ -83,15 +84,16 @@ def main(*arglist: str) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     spec = hf_eval.build_spec(args)
     logger.info("spec: %s", json.dumps(spec))
-    codes = dict(
-        zip(
-            (run["run_id"] for run in spec["runs"]),
-            evaluate.with_options(gpu=args.gpu, max_containers=args.max_containers).starmap(
-                [(spec, run) for run in spec["runs"]]
-            ),
-            strict=True,
-        )
+    # A run that raises fails alone: the others keep their containers, whose seals are already claimed.
+    outcomes = evaluate.with_options(gpu=args.gpu, max_containers=args.max_containers).starmap(
+        [(spec, run) for run in spec["runs"]], return_exceptions=True, wrap_returned_exceptions=False
     )
+    codes = {}
+    for run, outcome in zip(spec["runs"], outcomes, strict=True):
+        if isinstance(outcome, BaseException):
+            logger.error("%s raised: %r", run["run_id"], outcome)
+            outcome = 1
+        codes[run["run_id"]] = outcome
     logger.info("exit codes: %s", json.dumps(codes))
     if any(codes.values()):
         raise SystemExit(1)
