@@ -118,14 +118,16 @@ def evaluate(
     max_turns: int,
     concurrency: int,
     header: dict[str, Any],
+    native_template: bool,
 ) -> dict[str, Any]:
     """Serve the model and play ``rows`` once per seed, each seed in a spawned process. Writes the predictions,
     metrics, config and server log under ``out``; returns the metrics."""
     from medimg.eval import records, seed_pass  # noqa: PLC0415  in the training image only
 
     budgets, scoring = terms["budgets"], terms["scoring"]
-    server_cmd = vllm_server.serve_command(str(model_dir), SERVED_NAME, budgets["max_model_len"])
-    _require_serving(terms, server_cmd)
+    server_cmd = vllm_server.serve_command(str(model_dir), SERVED_NAME, budgets["max_model_len"], native_template)
+    if not native_template:
+        _require_serving(terms, server_cmd)
     logger.info("server: %s", server_cmd)
     server = vllm_server.tee(server_cmd, out / "vllm.log", "vllm", _server_env(), cwd="/tmp")
     try:
@@ -144,6 +146,7 @@ def evaluate(
                 concurrency=concurrency,
                 seed=seed,
                 rows=rows,
+                native_template=native_template,
             )
             for seed in seeds
         ]
@@ -212,7 +215,15 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=sampling["top_k"], help="exploratory only")
     parser.add_argument("--max-turns", type=int, help="exploratory only (default: the mode's)")
     parser.add_argument("--limit", type=int, default=0, help="exploratory only: a seeded subset of the eval set")
+    parser.add_argument(
+        "--native-template",
+        action="store_true",
+        help="exploratory, with --no-tools: serve a model outside the Qwen3.5 family on its own chat template, with "
+        "no reasoning parser or thinking budget",
+    )
     args = parser.parse_args()
+    if args.native_template and not args.no_tools:
+        parser.error("--native-template serves no tool-call parser: pass --no-tools")
 
     mode = "no_tools" if args.no_tools else "tools"
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
@@ -230,6 +241,8 @@ def main() -> None:
         "limit": args.limit,
     }
     found = contract.deviations(terms, settings)
+    if args.native_template:
+        found.append("serving: the model's own chat template, no reasoning or tool-call parser, no thinking budget")
 
     set_dir = eval_set.resolve(args.eval_set)
     set_meta, rows = eval_set.load(set_dir)
@@ -293,6 +306,7 @@ def main() -> None:
         max_turns=max_turns,
         concurrency=args.concurrency,
         header=header,
+        native_template=args.native_template,
     )
     summary = {k: metrics[k] for k in ("validity", "throughput", "metrics", "episodes")}
     logger.info("%s", json.dumps(summary, indent=1))

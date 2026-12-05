@@ -4,7 +4,7 @@ run confined, and medimg.eval.eval_run's metrics (and medimg.eval.paired's diffe
 --out. Run it as root in the Halo image, from the checkout at /workspace:
 
     python3 -m medimg.eval.reproduce --model <hub id[@revision] or dir> --split test|nova --out <dir> \\
-        [--no-tools] [--seeds 0,1,2] [--limit N] [--paired-with <an earlier run's --out>]
+        [--no-tools [--native-template]] [--seeds 0,1,2] [--limit N] [--paired-with <an earlier run's --out>]
 """
 
 import argparse
@@ -34,10 +34,11 @@ def eval_argv(args: argparse.Namespace, eval_set_ref: str) -> list[str]:
     """medimg.eval.eval_run's command for ``args``: the test split as the model's --final run, NOVA as an external set,
     and any seed list or subset off the contract labelled exploratory; refuses a test run off the contract."""
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
-    off_contract = seeds != contract.load()["sampling"]["seeds"] or bool(args.limit)
+    off_contract = seeds != contract.load()["sampling"]["seeds"] or bool(args.limit) or args.native_template
     if args.split == "test" and off_contract:
         raise SystemExit(
-            "the test split runs whole, on the contract's seeds: pass --limit or --seeds with --split nova"
+            "the test split runs whole, on the contract's seeds and serving: pass --limit, --seeds or "
+            "--native-template with --split nova"
         )
     argv = [
         sys.executable,
@@ -52,7 +53,8 @@ def eval_argv(args: argparse.Namespace, eval_set_ref: str) -> list[str]:
         "--out-root",
         str(args.out),
     ]
-    argv += ["--no-tools"] * args.no_tools + ["--final"] * (args.split == "test")
+    argv += ["--no-tools"] * args.no_tools + ["--native-template"] * args.native_template
+    argv += ["--final"] * (args.split == "test")
     if off_contract:
         argv += ["--exploratory", f"--seeds={','.join(map(str, seeds))}", f"--limit={args.limit}"]
     return argv
@@ -60,7 +62,7 @@ def eval_argv(args: argparse.Namespace, eval_set_ref: str) -> list[str]:
 
 def _commit() -> str:
     found = subprocess.run(["git", "rev-parse", "HEAD"], cwd=contract.REPO, capture_output=True, text=True)
-    return found.stdout.strip() if found.returncode == 0 else "unknown"
+    return found.stdout.strip() if found.returncode == 0 else os.environ.get("HALO_EVAL_COMMIT", "unknown")
 
 
 def main() -> None:
@@ -72,6 +74,11 @@ def main() -> None:
     parser.add_argument("--no-tools", action="store_true", help="one turn, no tool schema: the direct-grounding arm")
     parser.add_argument("--seeds", default=",".join(map(str, contract.load()["sampling"]["seeds"])))
     parser.add_argument("--limit", type=int, default=0, help="a seeded subset of NOVA's slices (exploratory)")
+    parser.add_argument(
+        "--native-template",
+        action="store_true",
+        help="with --no-tools: a model outside the Qwen3.5 family on its own chat template (exploratory)",
+    )
     parser.add_argument("--eval-set", help="the test eval set's Hub id or a local copy (default: the published one)")
     parser.add_argument("--paired-with", type=pathlib.Path, help="an earlier run's --out on the same split and mode")
     args = parser.parse_args()

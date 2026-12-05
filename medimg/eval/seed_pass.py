@@ -62,7 +62,8 @@ print(json.dumps({"env": sorted(os.environ), "environs": environs, "socket": att
 class SeedPass:
     """Everything one pass needs, picklable for a spawned process. ``rows`` are :mod:`medimg.eval.eval_set` rows,
     ``terms`` the frozen contract and ``mode`` one of its modes; ``sampler``, ``seed`` and ``max_turns`` are the run's
-    (the contract's, unless the run is exploratory)."""
+    (the contract's, unless the run is exploratory). ``native_template`` drops the protocol's thinking budget, which vLLM
+    enforces only through the student's reasoning parser."""
 
     model: str
     protocol: str
@@ -76,6 +77,7 @@ class SeedPass:
     concurrency: int
     seed: int
     rows: list[dict[str, Any]]
+    native_template: bool = False
 
 
 class _TimeoutCountingTransport(httpx.AsyncHTTPTransport):
@@ -152,6 +154,8 @@ def _require_budgets(job: SeedPass, rollout) -> None:
         "max_episode_tokens": rollout.max_episode_tokens,
         "request_timeout_s": rollout.request_timeout,
     }
+    if job.native_template:
+        del found["max_thinking_tokens"]
     differ = {name: (value, budgets[name]) for name, value in found.items() if value != budgets[name]}
     if differ:
         raise RuntimeError(f"{job.protocol} sets budgets the contract does not (found, contract): {differ}")
@@ -167,6 +171,8 @@ def play_seed(job: SeedPass) -> tuple[dict[str, Any], list[dict[str, Any]], int]
     os.environ["HALO_EVAL_EXTRA_BODY"] = records.seed_overlay(job.seed)
     training = TrainingContract.load(job.protocol)
     training = replace(training, model_config=replace(training.model_config, model_name_or_path=job.model))
+    if job.native_template:
+        training = replace(training, async_config=replace(training.async_config, rollout_max_thinking_tokens=None))
     gold_field = training.env_config.environment_kwargs.get("gold_field", "boxes")
     env = _build_environment(job, training)
     try:

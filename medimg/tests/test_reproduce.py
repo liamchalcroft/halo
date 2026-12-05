@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from medimg import vllm_server
 from medimg.eval import eval_set, reproduce
 
 
@@ -12,6 +13,7 @@ def args(**overrides) -> argparse.Namespace:
         "split": "nova",
         "out": "/tmp/out",
         "no_tools": False,
+        "native_template": False,
         "seeds": "0,1,2",
         "limit": 0,
     }
@@ -37,10 +39,25 @@ def test_a_subset_or_other_seeds_on_nova_are_labelled_exploratory(overrides, fla
     assert "--exploratory" in argv and flags in argv
 
 
-@pytest.mark.parametrize("overrides", [{"limit": 16}, {"seeds": "0"}])
+def test_a_native_template_run_on_nova_is_exploratory_and_passed_on():
+    argv = reproduce.eval_argv(args(no_tools=True, native_template=True), "set")
+    assert "--native-template" in argv and "--no-tools" in argv and "--exploratory" in argv
+    assert argv[argv.index("--run-id") + 1] == "nova-no_tools"
+
+
+@pytest.mark.parametrize("overrides", [{"limit": 16}, {"seeds": "0"}, {"no_tools": True, "native_template": True}])
 def test_the_test_split_off_the_contract_is_refused(overrides):
     with pytest.raises(SystemExit, match="test split runs whole"):
         reproduce.eval_argv(args(split="test", **overrides), "set")
+
+
+def test_the_native_template_drops_the_students_template_and_parsers():
+    student = vllm_server.serve_command("m", "s", 16384)
+    native = vllm_server.serve_command("m", "s", 16384, native_template=True)
+    flags = ("--chat-template", "--reasoning-parser", "--tool-call-parser", "--enable-auto-tool-choice")
+    assert all(flag in student for flag in flags)
+    assert not any(flag in native for flag in flags)
+    assert "--max-model-len 16384" in native and "--limit-mm-per-prompt" in native
 
 
 def release(tmp_path):
