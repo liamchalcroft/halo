@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 # The brain_v3b test split's eval set (312 held-out patients, 1171 slices), pinned to the revision every reported test
 # number used.
-TEST_SET = "liamchalcroft/brainloc-brain-v3b-test"
+TEST_SET = "liamchalcroft/brainloc-brain-v3b-test@3f26396660c46bd0c0f5fb67a2c8dac959e46ebf"
 NOVA_SET_DIR = "nova-eval-set"
 
 

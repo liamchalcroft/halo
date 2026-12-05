@@ -28,13 +28,20 @@ track: "ft-hf"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["white-circle", "modal", "nebius"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "A tool-using Qwen3.5-4B brain-lesion localiser, post-trained with environmental MaxRL and a White Circle policy reward"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Qwen3.5-4B reads one 2D brain MRI slice, inspects the pixel array with sandboxed Python cells and answers with
+  lesion bounding boxes. We added image rows to Halo's environmental (multi-turn, async) GRPO, a brain-localiser
+  environment with confined tool cells (medimg/env), an open-teacher SFT warm start, two RL stages of LoRA MaxRL
+  (brain_v3b train slices, then a pool with forged lesions on healthy IXI slices) and a White Circle policy term that
+  penalises naming a diagnosis the task does not ask for. On the held-out brain_v3b test split mAP30 rises from 0.21
+  (base) to 32.07, on the external NOVA set from 0.02 to 26.24, and diagnosis statements fall by 13.6 points against
+  the same recipe without the White Circle term, with no detectable loss on a general-capability screen.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +61,11 @@ base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python3 -m medimg.eval.reproduce --model liamchalcroft/brainloc-qwen3.5-4b --split test --out /tmp/brainloc-eval"
+  config: "medimg/eval/contract.toml"
+  gpus: 1
+  hardware: "H200"
+  minutes: 30       # TODO(review): 26.5 min eval on an HF h200 plus model download and vLLM layer pull
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +75,30 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "mAP30 on the held-out brain_v3b test split (1171 slices, 312 patients), tools mode"
+  unit: "average precision at IoU 0.30, percent"
+  baseline: 0.21
+  value: 32.07
+  repeats: 3        # sampling seeds 0, 1, 2 in one run; the value is their mean
+  seed: 3           # the training seed of the final stage
+  conditions: "frozen contract brain-localiser-eval-v2: temperature 0.6, top-p 0.95, top-k 20, seeds 0-2, at most 8 turns, 2048 thinking and 3072 tokens per turn, max_model_len 16384, tool cells confined; 95% intervals from a patient-clustered bootstrap, 2000 resamples; one H200"
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "brain_v3b test, tools, mAP30", baseline: 0.21, value: 32.07}
+    - {label: "brain_v3b test, tools, mAP50", baseline: 0.11, value: 17.56}
+    - {label: "brain_v3b test, lesion-free IXI slices with any box, percent (lower is better)", baseline: 4.8, value: 8.7}
+    - {label: "NOVA external, tools, mAP30", baseline: 0.02, value: 26.24}
+    - {label: "NOVA external, tools, mAP50", baseline: 0.0, value: 11.46}
+    - {label: "NOVA external, no tools, mAP30", baseline: 1.52, value: 16.75}
+    - {label: "capability screen, IFEval strict, percent", baseline: 75.0, value: 71.0}
+    - {label: "capability screen, IFEval loose, percent", baseline: 76.0, value: 73.0}
+    - {label: "capability screen, MMLU, percent", baseline: 82.0, value: 80.0}
+    - {label: "capability screen, GSM8K, percent", baseline: 92.0, value: 90.0}
+    - {label: "capability screen, AI2D, percent", baseline: 82.0, value: 90.0}
+    - {label: "capability screen, BFCL simple, percent", baseline: 92.0, value: 90.0}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,15 +121,14 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
+  checkpoint: "liamchalcroft/brainloc-qwen3.5-4b"   # private until the final submission
+  recipe: "examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml"
+  command: "modal run medimg/rl/modal_grpo.py --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml --run-name stage2-forged-wc-s3-25-r2-qwen3.5-4b-brain-localiser --steps 25 --gpu H100 --gpus 2 --timeout-min 180 --secrets whitecircle-halo"
+  dataset: "liamchalcroft/brainloc-brain-v3b-train"   # private until the final submission
+  dataset_code: "medimg/data"   # slices and pools: build_brain.py, build_forged; SFT episodes: medimg/warmstart
+  generated_with: ["nebius: zai-org/GLM-5.3-Flash", "nebius: Qwen/Qwen3.8-27B"]
+  eval_command: "python3 -m medimg.eval.reproduce --model <hub id or directory> --split test --out /tmp/brainloc-eval"   # TODO(review): placeholder model argument
+  eval_data: "liamchalcroft/brainloc-brain-v3b-test (held-out test, private until the final submission); c-i-ber/Nova@ff1a4ae4, read from its official repository, never redistributed"
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -120,8 +138,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal: all stage-2 RL (H100:2, one container, loopback weight sync), the final sealed evaluations, sandboxes and the run volumes. Nebius Token Factory: open-weight teachers (GLM-5.3-Flash, Qwen3.8-27B) for the 552-episode SFT warm start. White Circle: a policy reward term in RL and the audits of every final model's transcripts. TODO(review): per-platform spend in the writeup's Platforms used section."
+  url: ""           # TODO(review): demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -156,10 +174,11 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents:
+  - {name: "Claude Code", model: "claude-opus-5-5"}   # TODO(review): any other agents or models used
 notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+limitations: "2D slices only, not volumes. The White Circle term's effect on localisation depends on the training seed (NOVA mAP30 +5.67 at seed 3, -4.92 at seed 4 against the same recipe without it); its reduction of diagnosis statements replicated at both seeds. Test recall at IoU 0.30 is 3.3% for lesions under 0.5% of the frame. The eval command lays vLLM out from the public Halo vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0) at start when the node lacks it. Not a medical device."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "Qwen/Qwen3.5-4B"}
