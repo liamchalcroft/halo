@@ -10,6 +10,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Best-use tracks: white-circle, modal, nebius
 - Team lead: @liamchalcroft
 - Branch of the public fork that holds the final code: vlm-env-grpo
+- Writeup and demo: https://huggingface.co/spaces/liamchalcroft/brainloc-demo
 
 ## What changed and why
 
