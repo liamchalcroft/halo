@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: Qwen/Qwen3.5-4B
 - Best-use tracks: white-circle, modal, nebius
 - Team lead: @liamchalcroft
-- Branch of the public fork that holds the final code: <!-- TODO(review) -->
+- Branch of the public fork that holds the final code: vlm-env-grpo
 
 ## What changed and why
 
@@ -36,12 +36,12 @@ seed 3.
 ## How to reproduce
 
 ```bash
-python3 -m medimg.eval.reproduce --model liamchalcroft/brainloc-qwen3.5-4b --split test --out /tmp/brainloc-eval
+python3 -m medimg.eval.reproduce --model ${MODEL:-liamchalcroft/brainloc-qwen3.5-4b} --split test --out /tmp/brainloc-eval
 ```
 
 One H200, about 30 minutes, as root in the public Halo image with the checkout at `/workspace` and no credential. One
-run covers the three sampling seeds. `--model Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a` scores the
-base model; `--split nova` scores NOVA from its official repository; `--paired-with <an earlier --out>` adds the
+run covers the three sampling seeds. `MODEL=Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a` scores the base
+model; `--split nova` scores NOVA from its official repository; `--paired-with <an earlier --out>` adds the
 patient-clustered paired bootstrap.
 
 ## What it builds on
