@@ -10,12 +10,14 @@ synthetic (forged IXI-train slices, exploratory runs only). Standard library onl
 
 import argparse
 import base64
+import csv
 import hashlib
 import json
 import logging
 import pathlib
 import random
 import shutil
+from collections import defaultdict
 from typing import Any
 
 from medimg.eval import contract
@@ -29,6 +31,10 @@ NOVA_PROMPT = "A brain MRI slice. Find every focal lesion and give its bounding 
 SPLIT_KINDS = ("dev", "test", "external", "synthetic")
 # The row field that marks a forged slice (its program and render provenance).
 FORGERY_FIELD = "forgery"
+NOVA_REPO = "c-i-ber/Nova"
+# The NOVA release behind every reported NOVA number, and the sha256 of the rows it builds.
+NOVA_REVISION = "ff1a4ae40cc4352011f1d3e0fd293c26a93c418b"
+NOVA_ROWS_SHA256 = "bfd60ca0be787e5bb1a00de94cea18b38736d3e36ceccee8e2179f655b213460"
 
 
 def brain_prompt(sequence: str) -> str:
@@ -85,20 +91,62 @@ def build_brain_v3b(
     )
 
 
-def build_nova(manifest: pathlib.Path, root: pathlib.Path, out: pathlib.Path):
-    entries = sorted(
-        (json.loads(line) for line in manifest.read_text().splitlines() if line.strip()), key=lambda e: e["image"]
-    )
-    rows = [
-        {"image": f"images/{e['image']}", "case": e["case_id"], "sequence": None, "gold": e["boxes"]} for e in entries
+def _nova_rows(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {"image": f"images/{e['image']}", "case": e["case_id"], "sequence": None, "gold": e["boxes"]}
+        for e in sorted(entries, key=lambda e: e["image"])
     ]
+
+
+def build_nova(manifest: pathlib.Path, root: pathlib.Path, out: pathlib.Path):
+    entries = [json.loads(line) for line in manifest.read_text().splitlines() if line.strip()]
     _write(
         out,
         "nova",
         f"nova manifest sha256 {contract.sha256(manifest)}",
-        rows,
+        _nova_rows(entries),
         {f"images/{e['image']}": root / e["image"] for e in entries},
     )
+
+
+def nova_hub_entries(release: pathlib.Path) -> list[dict[str, Any]]:
+    """One manifest entry per slice of a NOVA release directory (its images/ and bboxes_gold.csv), as
+    medimg.data.brain_download lays the release out under nova/hf."""
+    boxes = defaultdict(list)
+    with (release / "bboxes_gold.csv").open() as f:
+        for r in csv.DictReader(f):
+            boxes[r["filename"]].append([float(r[k]) for k in ("x", "y", "width", "height")])
+    return [
+        {"image": f"hf/images/{path.name}", "case_id": path.stem.split("_")[0], "boxes": boxes.get(path.name, [])}
+        for path in sorted((release / "images").glob("case*.png"))
+    ]
+
+
+def build_nova_hub(out: pathlib.Path) -> None:
+    """NOVA's eval set from its pinned Hub release, downloaded without a token; raises unless its rows are the ones
+    every reported NOVA number was measured on."""
+    from huggingface_hub import snapshot_download  # noqa: PLC0415  in the training image only
+
+    release = pathlib.Path(
+        snapshot_download(
+            NOVA_REPO,
+            repo_type="dataset",
+            revision=NOVA_REVISION,
+            token=False,
+            allow_patterns=["bboxes_gold.csv", "images/case*.png"],
+        )
+    )
+    entries = nova_hub_entries(release)
+    _write(
+        out,
+        "nova",
+        f"{NOVA_REPO}@{NOVA_REVISION}",
+        _nova_rows(entries),
+        {f"images/{e['image']}": release / "images" / pathlib.Path(e["image"]).name for e in entries},
+    )
+    built = json.loads((out / META).read_text())["rows_sha256"]
+    if built != NOVA_ROWS_SHA256:
+        raise SystemExit(f"{out / ROWS} has sha256 {built}, not the reported NOVA set's {NOVA_ROWS_SHA256}")
 
 
 def image_data_uri(path: str) -> str:

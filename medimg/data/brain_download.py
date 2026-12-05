@@ -20,12 +20,12 @@ from PIL import Image
 
 from medimg.data.slices import AFFINE_ATOL_MM, integer_labels, load_volume
 from medimg.data.sources import MSD_BRAIN_SEQUENCES
+from medimg.eval.eval_set import NOVA_REPO
 
 ISLES22_URL = "https://zenodo.org/api/records/7960856/files/ISLES-2022.zip/content"
 MSLESSEG_URL = "https://ndownloader.figshare.com/files/52771814"
 MSD_BRAIN_URL = "https://msd-for-monai.s3-us-west-2.amazonaws.com/Task01_BrainTumour.tar"
 IXI_URL = "https://biomedic.doc.ic.ac.uk/brain-development/downloads/IXI/IXI-{sequence}.tar"
-NOVA_REPO = "c-i-ber/Nova"
 NOVA_LICENCE = "CC-BY-NC-SA-4.0 (HF c-i-ber/Nova; evaluation only, never train on it)"
 NOVA_IMAGES = 906
 NOVA_BOXES = 1068

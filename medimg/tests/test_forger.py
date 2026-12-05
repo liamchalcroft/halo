@@ -515,7 +515,7 @@ def test_the_forged_and_static_arms_differ_only_in_dataset_output_dir_and_run_na
     assert forged["dataset"] == ["/runs/datasets/stage2/forged.jsonl"]
     assert static["dataset"] == ["/runs/datasets/stage2/static.jsonl"]
     run_names = {arm: text.split("--run-name ")[1].split()[0] for arm, text in texts.items()}
-    assert run_names == {arm: f"stage2-{arm}-s2-25-qwen3.5-4b-brain-localiser" for arm in texts}
+    assert run_names == {arm: f"stage2-{arm}-s3-25-qwen3.5-4b-brain-localiser" for arm in texts}
 
 
 # Synthetic eval sets
