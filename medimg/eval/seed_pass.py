@@ -20,8 +20,8 @@ from halo.environments.registry import build_environment
 from halo.environments.rollouts.eval_runner import collect_results
 from halo.inference.openai_client import build_openai_client
 from medimg.credentials import is_credential
-from medimg.env.environment import CELL_MEMORY_MB, build_cell_sandbox
-from medimg.eval import eval_set, records
+from medimg.env.environment import CELL_MEMORY_MB, DIRECT_SYSTEM_PROMPT, SYSTEM_PROMPT, build_cell_sandbox
+from medimg.eval import eval_set, prompt_variants, records
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +63,8 @@ class SeedPass:
     """Everything one pass needs, picklable for a spawned process. ``rows`` are :mod:`medimg.eval.eval_set` rows,
     ``terms`` the frozen contract and ``mode`` one of its modes; ``sampler``, ``seed`` and ``max_turns`` are the run's
     (the contract's, unless the run is exploratory). ``native_template`` drops the protocol's thinking budget, which vLLM
-    enforces only through the student's reasoning parser; ``tool_observations`` is the environment's (exploratory unless
-    ``real``)."""
+    enforces only through the student's reasoning parser; ``tool_observations`` is the environment's, ``box_convention``
+    and ``scope_instruction`` the :mod:`medimg.eval.prompt_variants` (each exploratory unless the contract's)."""
 
     model: str
     protocol: str
@@ -80,6 +80,8 @@ class SeedPass:
     rows: list[dict[str, Any]]
     native_template: bool = False
     tool_observations: str = "real"
+    box_convention: str = "pixel_xy"
+    scope_instruction: bool = False
 
 
 class _TimeoutCountingTransport(httpx.AsyncHTTPTransport):
@@ -104,17 +106,25 @@ async def _collect(env, examples, client, rollout, concurrency: int) -> list[dic
 
 
 def _build_environment(job: SeedPass, training: TrainingContract):
+    """The pass's environment, on the contract's system prompt with the job's prompt variants applied; raises when the
+    prompt it was built on is not that one."""
     config = training.env_config.to_env_config()
     config["max_turns"] = job.max_turns
     if job.mode == "no_tools":
         config["tools"] = False
     else:
         config.update(SANDBOX_OPTIONS[job.sandbox_backend], tool_observations=job.tool_observations)
+    base = SYSTEM_PROMPT if job.mode == "tools" else DIRECT_SYSTEM_PROMPT
+    prompt = prompt_variants.system_prompt(base, job.box_convention, job.scope_instruction)
+    if prompt != base:
+        config["system_prompt"] = prompt
     env = build_environment(training.env_config.environment_type, config)
-    prompt_sha = hashlib.sha256(env.system_prompt.encode()).hexdigest()
-    if prompt_sha != job.terms["modes"][job.mode]["system_prompt_sha256"]:
+    base_sha = hashlib.sha256(base.encode()).hexdigest()
+    if base_sha != job.terms["modes"][job.mode]["system_prompt_sha256"] or env.system_prompt != prompt:
         env.close()
-        raise RuntimeError(f"the {job.mode} system prompt (sha256 {prompt_sha[:12]}) is not the contract's")
+        raise RuntimeError(
+            f"the {job.mode} system prompt (base sha256 {base_sha[:12]}) is not the contract's with this run's variants"
+        )
     return env
 
 
@@ -217,7 +227,7 @@ def play_seed(job: SeedPass) -> tuple[dict[str, Any], list[dict[str, Any]], int]
             "tools": env.get_tools_schema(),
         }
         pass_records = [
-            records.episode_record(row, job.seed, result["samples"][0])
+            records.episode_record(row, job.seed, result["samples"][0], job.box_convention)
             for row, result in zip(job.rows, results, strict=True)
         ]
         return pass_contract, pass_records, _TimeoutCountingTransport.timeouts

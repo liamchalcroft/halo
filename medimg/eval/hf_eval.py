@@ -23,7 +23,7 @@ from collections.abc import Callable
 
 from medimg import credentials, hf_jobs
 from medimg.env.host_lockdown import lock_host_for_cells
-from medimg.eval import contract, eval_run
+from medimg.eval import contract, eval_run, prompt_variants
 
 logger = logging.getLogger(__name__)
 
@@ -135,17 +135,19 @@ def build_spec(args: argparse.Namespace) -> dict:
     unknown = sorted({run["mode"] for run in runs} - set(MODES))
     if unknown:
         raise SystemExit(f"unknown mode {unknown}: one of {sorted(MODES)}")
-    if (args.limit or args.seeds or args.temperature is not None or args.tool_observations != "real") and not (
-        args.exploratory
-    ):
+    off_contract = args.limit or args.seeds or args.temperature is not None or args.tool_observations != "real"
+    off_contract = off_contract or args.native_template or args.box_convention != "pixel_xy" or args.scope_instruction
+    if off_contract and not args.exploratory:
         raise SystemExit(
-            "--limit, --seeds, --temperature and --tool-observations leave the contract: pass --exploratory to label "
-            "the runs so"
+            "--limit, --seeds, --temperature, --tool-observations, --native-template, --box-convention and "
+            "--scope-instruction leave the contract: pass --exploratory to label the runs so"
         )
     if args.tool_observations != "real" and any(run["mode"] == "no_tools" for run in runs):
         raise SystemExit(
             f"--tool-observations {args.tool_observations} replaces tool outputs: run every --run in tools"
         )
+    if (args.native_template or args.box_convention != "pixel_xy") and any(run["mode"] == "tools" for run in runs):
+        raise SystemExit("--native-template and --box-convention serve the no-tools arm: run every --run in no_tools")
     terms = contract.load()
     if not args.exploratory:
         for mode in sorted({run["mode"] for run in runs}):
@@ -173,6 +175,8 @@ def build_spec(args: argparse.Namespace) -> dict:
     passed += [f"--limit={args.limit}"] * bool(args.limit) + [f"--seeds={args.seeds}"] * bool(args.seeds)
     passed += [f"--temperature={args.temperature}"] * (args.temperature is not None)
     passed += [f"--tool-observations={args.tool_observations}"] * (args.tool_observations != "real")
+    passed += ["--native-template"] * args.native_template + ["--scope-instruction"] * args.scope_instruction
+    passed += [f"--box-convention={args.box_convention}"] * (args.box_convention != "pixel_xy")
     return {
         "runs": runs,
         "eval_set": args.eval_set,
@@ -214,6 +218,14 @@ def add_eval_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--tool-observations", choices=eval_run.TOOL_OBSERVATIONS, default="real", help="exploratory unless real"
     )
+    parser.add_argument("--native-template", action="store_true", help="exploratory, no_tools runs only")
+    parser.add_argument(
+        "--box-convention",
+        choices=prompt_variants.BOX_CONVENTIONS,
+        default="pixel_xy",
+        help="exploratory unless pixel_xy",
+    )
+    parser.add_argument("--scope-instruction", action="store_true", help="exploratory")
 
 
 def main() -> None:

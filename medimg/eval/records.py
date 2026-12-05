@@ -10,8 +10,8 @@ from typing import Any
 import numpy as np
 
 from halo.environments.rollouts.episode_loop import is_context_overflow
-from medimg.env.rewards import parse_answer
-from medimg.eval import nova_scorer
+from medimg.env.rewards import FRAME_SIZE, parse_answer
+from medimg.eval import nova_scorer, prompt_variants
 
 # Gold-box size groups: area as a fraction of the 480 x 480 frame, small below the first edge, large from the second.
 SIZE_EDGES = {"small": 0.005, "large": 0.02}
@@ -77,16 +77,23 @@ def _cell_sources(messages: Sequence[dict[str, Any]]) -> list[str]:
     return sources
 
 
-def episode_record(row: dict[str, Any], seed: int, sample: dict[str, Any]) -> dict[str, Any]:
+def episode_record(
+    row: dict[str, Any], seed: int, sample: dict[str, Any], box_convention: str = "pixel_xy"
+) -> dict[str, Any]:
     """One prediction record from an eval sample (``collect_results`` with ``collect_trajectories``): the parsed
-    boxes ([x1, y1, x2, y2] pixels) of a completed episode's final answer, none for an episode that never answered or
-    whose answer does not parse, and the episode's statistics. The image's data URI is replaced by its id."""
+    boxes ([x1, y1, x2, y2] pixels) of a completed episode's final answer, read in ``box_convention``
+    (:mod:`medimg.eval.prompt_variants`), none for an episode that never answered or whose answer does not parse, and
+    the episode's statistics. The image's data URI is replaced by its id."""
     trajectory = sample.get("trajectory") or {}
     info = trajectory.get("info") or {}
     stats = sample.get("stats") or {}
     completed = bool(info.get("completed"))
     final_response = info.get("final_response") if completed else None
-    answer = parse_answer(final_response) if final_response else None
+    answer = (
+        parse_answer(prompt_variants.frame_answer(final_response, box_convention, FRAME_SIZE))
+        if final_response
+        else None
+    )
     predictions = (
         []
         if answer is None

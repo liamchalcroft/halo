@@ -32,7 +32,7 @@ from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
 from medimg import credentials, vllm_server
-from medimg.eval import contract, eval_set
+from medimg.eval import contract, eval_set, prompt_variants
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +122,8 @@ def evaluate(
     header: dict[str, Any],
     native_template: bool,
     tool_observations: str,
+    box_convention: str,
+    scope_instruction: bool,
 ) -> dict[str, Any]:
     """Serve the model and play ``rows`` once per seed, each seed in a spawned process. Writes the predictions,
     metrics, config and server log under ``out``; returns the metrics."""
@@ -151,6 +153,8 @@ def evaluate(
                 rows=rows,
                 native_template=native_template,
                 tool_observations=tool_observations,
+                box_convention=box_convention,
+                scope_instruction=scope_instruction,
             )
             for seed in seeds
         ]
@@ -232,7 +236,21 @@ def main() -> None:
         help="exploratory unless real: what the model reads of each cell it ran, its output, the output with every "
         "computed number redrawn (sham) or a fixed withheld notice (empty)",
     )
+    parser.add_argument(
+        "--box-convention",
+        choices=prompt_variants.BOX_CONVENTIONS,
+        default="pixel_xy",
+        help="exploratory unless pixel_xy, with --no-tools: the box convention the prompt asks for and answers are "
+        "read in",
+    )
+    parser.add_argument(
+        "--scope-instruction",
+        action="store_true",
+        help="exploratory: append an instruction to report only locations and visual descriptions to the system prompt",
+    )
     args = parser.parse_args()
+    if args.box_convention != "pixel_xy" and not args.no_tools:
+        parser.error(f"--box-convention {args.box_convention} rewrites the no-tools prompt: pass --no-tools")
     if args.native_template and not args.no_tools:
         parser.error("--native-template serves no tool-call parser: pass --no-tools")
     if args.tool_observations != "real" and args.no_tools:
@@ -258,6 +276,12 @@ def main() -> None:
         found.append("serving: the model's own chat template, no reasoning or tool-call parser, no thinking budget")
     if args.tool_observations != "real":
         found.append(f"tool observations: {args.tool_observations}, contract 'real'")
+    if args.box_convention != "pixel_xy":
+        found.append(
+            f"box convention: {args.box_convention} in the prompt and the answer reading, contract 'pixel_xy'"
+        )
+    if args.scope_instruction:
+        found.append(f"system prompt: the contract's plus the paragraph {prompt_variants.SCOPE_INSTRUCTION!r}")
 
     set_dir = eval_set.resolve(args.eval_set)
     set_meta, rows = eval_set.load(set_dir)
@@ -323,6 +347,8 @@ def main() -> None:
         header=header,
         native_template=args.native_template,
         tool_observations=args.tool_observations,
+        box_convention=args.box_convention,
+        scope_instruction=args.scope_instruction,
     )
     summary = {k: metrics[k] for k in ("validity", "throughput", "metrics", "episodes")}
     logger.info("%s", json.dumps(summary, indent=1))

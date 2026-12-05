@@ -177,10 +177,35 @@ def test_an_exploratory_eval_passes_its_tool_observations_to_every_run(launched,
         assert "--tool-observations=sham" in hf_eval._eval_argv(spec, run, None)
 
 
+def test_an_exploratory_eval_passes_its_prompt_variants_and_native_template_to_every_run(launched, monkeypatch):
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/"))
+    runs = ["--run", "a", "m", "no_tools", "--run", "b", "n", "no_tools"]
+    variants = ["--native-template", "--box-convention", "gemma_yx1000", "--scope-instruction"]
+    parse(hf_eval, [*runs, *EVAL_SET, "--exploratory", *variants, "--dry-run"], monkeypatch)
+    spec = job_spec(hf_command(launched)[0])
+    for run in spec["runs"]:
+        argv = hf_eval._eval_argv(spec, run, None)
+        assert {"--native-template", "--box-convention=gemma_yx1000", "--scope-instruction"} <= set(argv)
+
+
+def test_an_eval_under_the_contract_passes_no_prompt_variant(launched, monkeypatch):
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/"))
+    parse(hf_eval, [*EVAL_RUNS, *EVAL_SET, "--dry-run"], monkeypatch)
+    argv = " ".join(
+        hf_eval._eval_argv(job_spec(hf_command(launched)[0]), {"run_id": "r", "model": "m", "mode": "tools"}, None)
+    )
+    assert "--box-convention" not in argv and "--scope-instruction" not in argv and "--native-template" not in argv
+
+
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
         (["--run", "a", "m", "tools", "--run", "a", "m", "no_tools"], "own run id"),
+        (["--run", "a", "m", "tools", "--scope-instruction"], "--exploratory"),
+        (["--run", "a", "m", "no_tools", "--box-convention", "gemma_yx1000"], "--exploratory"),
+        (["--run", "a", "m", "no_tools", "--native-template"], "--exploratory"),
+        (["--run", "a", "m", "tools", "--box-convention", "gemma_yx1000", "--exploratory"], "every --run in no_tools"),
+        (["--run", "a", "m", "tools", "--native-template", "--exploratory"], "every --run in no_tools"),
         (["--run", "a", "m", "agentic"], "unknown mode"),
         (["--run", "a", "m", "tools", "--limit", "10"], "--exploratory"),
         (["--run", "a", "m", "tools", "--seeds", "0"], "--exploratory"),
