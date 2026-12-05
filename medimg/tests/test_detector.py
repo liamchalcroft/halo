@@ -56,3 +56,9 @@ def test_map30_reads_records_with_the_pinned_scorer():
     hit = detector.prediction_record(row, [[10.0, 10.0, 30.0, 30.0]], [0.9])
     miss = detector.prediction_record(row, [[200.0, 200.0, 220.0, 220.0]], [0.9])
     assert detector.map30([hit]) == 1.0 and detector.map30([miss]) == 0.0
+
+
+def test_the_summary_versions_are_plain_strings_that_unpickle_without_torch():
+    versions = detector.library_versions()
+    assert {type(v) for v in versions.values()} == {str}
+    assert versions["torch"] == torch.__version__

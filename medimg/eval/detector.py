@@ -138,6 +138,12 @@ def predict(model: torch.nn.Module, rows: list[dict[str, Any]], device: str) -> 
     return records
 
 
+def library_versions() -> dict[str, str]:
+    """torch's and torchvision's versions as plain strings: torch's own version type would make the returned summary
+    need torch to unpickle on the launching host."""
+    return {"torch": str(torch.__version__), "torchvision": str(torchvision.__version__)}
+
+
 def map30(records: list[dict[str, Any]]) -> float:
     predictions = {
         r["image"]: [nova_scorer.Prediction(tuple(p["box"]), p["confidence"]) for p in r["predictions"]]
@@ -221,8 +227,7 @@ def train_and_predict(
         sets[name] = {**meta, "reference": str(directory)}
     summary = {
         "recipe": RECIPE,
-        "torch": torch.__version__,
-        "torchvision": torchvision.__version__,
+        **library_versions(),
         "gpu": torch.cuda.get_device_name(),
         "train_rows": len(train_rows),
         "train_rows_with_boxes": sum(bool(row["targets"]) for row in train_rows),
