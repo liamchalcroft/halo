@@ -38,6 +38,7 @@ from medimg.credentials import CREDENTIAL_ENV_VARS
 from medimg.env import epistemic, rewards, tools
 from medimg.env.causal_credit import (
     REQUEST_TIMEOUT,
+    WEIGHT_BOUNDS,
     Post,
     answer_target,
     causal_turn_weights,
@@ -349,6 +350,11 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
                 [*credited, None], turn_tokens, len(deltas), temperature=self.causal_credit_temperature
             )
             metrics["causal_weight_spread"] = max(weights) - min(weights)
+            searched = np.asarray(weights[: len(deltas)])
+            metrics["causal_weight_std"] = float(searched.std())
+            metrics["causal_weight_clipped_frac"] = float(
+                np.isclose(searched[:, None], WEIGHT_BOUNDS).any(axis=1).mean()
+            )
             if self.causal_credit == "train":
                 info[TURN_ADVANTAGE_WEIGHTS_KEY] = weights
         info["causal_credit"] = {"delta": deltas, "credited_delta": credited, "weights": weights}

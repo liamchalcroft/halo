@@ -602,6 +602,9 @@ def test_shuffled_credit_weights_the_turns_by_a_permutation_of_their_own_gaps(mo
     assert weights != own.info[TURN_ADVANTAGE_WEIGHTS_KEY]
     assert sum(w * n for w, n in zip(weights, tokens, strict=False)) == pytest.approx(sum(tokens))
     assert metrics["outcome/causal_scored"] == 1.0
+    assert metrics["outcome/causal_weight_std"] == pytest.approx(np.std(weights[:4]))
+    at_bound = sum(min(abs(w - 0.5), abs(w - 1.5)) < 1e-9 for w in weights[:4]) / 4
+    assert metrics["outcome/causal_weight_clipped_frac"] == pytest.approx(at_bound) and 0 < at_bound < 1
 
 
 def sampled_hint_episode(fraction: float, turns, lesion: bool = True, **kwargs):
