@@ -12,7 +12,7 @@ import torch
 from PIL import Image
 
 from medimg.env.rewards import MAX_ANSWER_BOXES
-from medimg.eval import detector
+from medimg.eval import detector, records
 
 
 def test_training_targets_are_corner_boxes_without_the_degenerate_ones():
@@ -62,3 +62,15 @@ def test_the_summary_versions_are_plain_strings_that_unpickle_without_torch():
     versions = detector.library_versions()
     assert {type(v) for v in versions.values()} == {str}
     assert versions["torch"] == torch.__version__
+
+
+def test_detector_records_carry_every_field_the_eval_aggregation_reads():
+    rows = [
+        detector.prediction_record(
+            {"image": "a", "case": "p", "gold": [[10, 10, 20, 20]]}, [[10.0, 10.0, 30.0, 30.0]], [0.9]
+        ),
+        detector.prediction_record({"image": "b", "case": "p", "gold": []}, [], []),
+    ]
+    split = records.split_metrics(rows, {}, resamples=10)
+    assert split["metrics"]["map30"]["value"] == 1.0
+    assert (split["episodes"]["parse_rate"], split["episodes"]["mean_tool_calls"]) == (1.0, 0.0)

@@ -50,6 +50,24 @@ RECIPE = {
 }
 
 
+# The episode statistics of an eval prediction record, for a single pass with no turns, tools or text.
+EPISODE_STATS = {
+    "turns": 1,
+    "tool_calls": 0,
+    "focal_anomalies_calls": 0,
+    "failed_cells": 0,
+    "guard_refusals": 0,
+    "length_capped": False,
+    "completion_tokens": 0,
+    "reward": None,
+    "error": None,
+    "generation_error": None,
+    "request_error": None,
+    "final_response": None,
+    "messages": [],
+}
+
+
 def target_boxes(gold_xywh: list[list[float]]) -> list[list[float]]:
     """Gold [x, y, w, h] boxes as [x1, y1, x2, y2] training targets, those with no area left out (the detector refuses
     a degenerate box)."""
@@ -72,6 +90,7 @@ def prediction_record(row: dict[str, Any], boxes: list[list[float]], scores: lis
         "completed": True,
         "parsed": True,
         "predictions": predictions,
+        **EPISODE_STATS,
     }
 
 
