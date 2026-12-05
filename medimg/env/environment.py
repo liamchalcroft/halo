@@ -9,7 +9,8 @@ import asyncio
 import logging
 import os
 import time
-from typing import Any
+import zlib
+from typing import Any, Literal, get_args
 
 import aiohttp
 import numpy as np
@@ -41,6 +42,7 @@ from medimg.env.causal_credit import (
     answer_target,
     causal_turn_weights,
     json_poster,
+    sham_observation,
     turn_deltas,
     validate_causal_credit,
 )
@@ -62,6 +64,10 @@ MODAL_CELL_SANDBOX = {
 }
 
 LAST_TURN_NOTICE = "One turn left: reply now with your final JSON answer and no tool call."
+# What the model reads of a cell that ran: its output (real), the output with every number the cell computed redrawn in
+# its own format (sham), or WITHHELD_OBSERVATION (empty). The cell runs and is credited alike under all three.
+ToolObservations = Literal["real", "sham", "empty"]
+WITHHELD_OBSERVATION = "(output withheld)"
 
 _FRAME_PROMPT = f"""You are a neuroradiologist reading a single 2D brain MRI slice for focal lesions. The image is \
 {rewards.FRAME_SIZE} x {rewards.FRAME_SIZE} pixels; coordinates are pixels in that frame, origin at the top-left, x to \
@@ -146,9 +152,11 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
     run's ``context_fields``. The objective is ``outcome_weight * O_cal + evidence_weight * E``, O_cal being the outcome
     less ``calibration_weight`` times the answer's Brier score; ``evidence_weight: 0`` with ``outcome_weight: 1`` is the
     outcome-only arm. ``tools: false`` is the tool-free arm: no tool schema, no sandbox, :data:`DIRECT_SYSTEM_PROMPT`,
-    the answer graded alike. ``causal_credit: log`` scores Delta_t at settlement and logs it, ``train`` also writes the
-    per-turn weights the trainer applies to positive advantages; y* is the episode's own answer, or with
-    ``causal_credit_target: gold`` the gold boxes (an ablation that puts labels into the scoring forward)."""
+    the answer graded alike. ``tool_observations`` (:data:`ToolObservations`) replaces what the model reads of each
+    cell it ran, a control for what the tool's output tells it. ``causal_credit: log`` scores Delta_t at settlement and
+    logs it, ``train`` also writes the per-turn weights the trainer applies to positive advantages; y* is the episode's
+    own answer, or with ``causal_credit_target: gold`` the gold boxes (an ablation that puts labels into the scoring
+    forward)."""
 
     DEFAULT_MAX_TURNS = 8
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
@@ -174,9 +182,18 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         causal_credit_server_url: str | None = None,
         causal_credit_temperature: float = 0.1,
         causal_credit_target: str = "own",
+        tool_observations: str = "real",
         **kwargs,
     ):
         require_bool(type(self).__name__, allow_unisolated_sandbox=allow_unisolated_sandbox, tools=tools)
+        if tool_observations not in get_args(ToolObservations):
+            raise ValueError(
+                f"tool_observations must be one of {get_args(ToolObservations)}, got {tool_observations!r}"
+            )
+        if tool_observations != "real" and not tools:
+            raise ValueError(
+                f"tool_observations: {tool_observations} replaces tool outputs, and tools: false has none."
+            )
         validate_causal_credit(
             causal_credit, causal_credit_server_url, causal_credit_temperature, causal_credit_target, tools
         )
@@ -246,6 +263,7 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         self.causal_credit_server_url = causal_credit_server_url
         self.causal_credit_temperature = causal_credit_temperature
         self.causal_credit_target = causal_credit_target
+        self.tool_observations = tool_observations
         self._slices: dict[int, tuple[np.ndarray, rewards.Anatomy, bool]] = {}
         self._sessions: dict[int, SandboxSession] = {}
 
@@ -368,9 +386,19 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
     def _answer_cell(self, code: str) -> str:
         """The cell's observation, with a notice when the episode has one turn left: the model is never told the turn
         cap otherwise, and an episode that runs past it scores nothing."""
-        observation = self._run_cell(code)
+        observation = self._shown_observation(self._run_cell(code), code)
         if self.active_trajectory().num_turns == self.max_turns - 1:
             observation = f"{observation}\n\n{LAST_TURN_NOTICE}"
+        return observation
+
+    def _shown_observation(self, observation: str, code: str) -> str:
+        """What the model reads of a cell's ``observation`` under ``tool_observations``; the sham is seeded by the turn
+        and the cell, as the causal-credit sham is."""
+        if self.tool_observations == "sham":
+            turn = self.active_trajectory().num_turns - 1
+            return sham_observation(observation, code, zlib.crc32(f"{turn}\n{code}".encode()))
+        if self.tool_observations == "empty":
+            return WITHHELD_OBSERVATION
         return observation
 
     def _run_cell(self, code: str) -> str:

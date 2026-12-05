@@ -168,6 +168,15 @@ def test_an_exploratory_eval_passes_its_seeds_and_temperature_to_every_run(launc
     assert argv[argv.index("--temperature=1.0") - 1] == "--seeds=0,1"
 
 
+def test_an_exploratory_eval_passes_its_tool_observations_to_every_run(launched, monkeypatch):
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/"))
+    runs = ["--run", "a", "m", "tools", "--run", "b", "n", "tools"]
+    parse(hf_eval, [*runs, *EVAL_SET, "--exploratory", "--tool-observations", "sham", "--dry-run"], monkeypatch)
+    spec = job_spec(hf_command(launched)[0])
+    for run in spec["runs"]:
+        assert "--tool-observations=sham" in hf_eval._eval_argv(spec, run, None)
+
+
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
@@ -177,6 +186,8 @@ def test_an_exploratory_eval_passes_its_seeds_and_temperature_to_every_run(launc
         (["--run", "a", "m", "tools", "--seeds", "0"], "--exploratory"),
         (["--run", "a", "m", "tools", "--temperature", "1.0"], "--exploratory"),
         (["--run", "a", "m", "tools", "--sandbox", "local"], "sandbox"),
+        (["--run", "a", "m", "tools", "--tool-observations", "sham"], "--exploratory"),
+        (["--run", "a", "m", "no_tools", "--tool-observations", "empty", "--exploratory"], "every --run in tools"),
     ],
 )
 def test_an_eval_launch_off_the_contract_is_refused(launched, monkeypatch, argv, message):

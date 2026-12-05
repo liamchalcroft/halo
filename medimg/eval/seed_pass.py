@@ -63,7 +63,8 @@ class SeedPass:
     """Everything one pass needs, picklable for a spawned process. ``rows`` are :mod:`medimg.eval.eval_set` rows,
     ``terms`` the frozen contract and ``mode`` one of its modes; ``sampler``, ``seed`` and ``max_turns`` are the run's
     (the contract's, unless the run is exploratory). ``native_template`` drops the protocol's thinking budget, which vLLM
-    enforces only through the student's reasoning parser."""
+    enforces only through the student's reasoning parser; ``tool_observations`` is the environment's (exploratory unless
+    ``real``)."""
 
     model: str
     protocol: str
@@ -78,6 +79,7 @@ class SeedPass:
     seed: int
     rows: list[dict[str, Any]]
     native_template: bool = False
+    tool_observations: str = "real"
 
 
 class _TimeoutCountingTransport(httpx.AsyncHTTPTransport):
@@ -107,7 +109,7 @@ def _build_environment(job: SeedPass, training: TrainingContract):
     if job.mode == "no_tools":
         config["tools"] = False
     else:
-        config.update(SANDBOX_OPTIONS[job.sandbox_backend])
+        config.update(SANDBOX_OPTIONS[job.sandbox_backend], tool_observations=job.tool_observations)
     env = build_environment(training.env_config.environment_type, config)
     prompt_sha = hashlib.sha256(env.system_prompt.encode()).hexdigest()
     if prompt_sha != job.terms["modes"][job.mode]["system_prompt_sha256"]:

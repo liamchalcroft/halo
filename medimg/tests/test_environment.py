@@ -6,7 +6,9 @@ import base64
 import hashlib
 import io
 import json
+import re
 import sys
+from typing import get_args
 
 import numpy as np
 import pytest
@@ -24,6 +26,7 @@ from halo.environments.registry import build_environment
 from medimg.env import environment, epistemic, rewards, tools
 from medimg.env.causal_credit import answer_target, causal_turn_weights
 from medimg.env.environment import BrainLocaliserEnvironment
+from medimg.eval import eval_run
 from medimg.tests.brains import synthetic_brain
 from medimg.tests.test_causal_credit import FakeServer
 
@@ -405,6 +408,50 @@ def test_only_the_turn_before_the_cap_carries_the_last_turn_notice(env):
     second = env.step(ids, [""], [tool_turn(cell)])[0]
     assert second.trajectory.messages[-1].content.endswith(environment.LAST_TURN_NOTICE)
     assert not second.done
+
+
+def first_observation(tool_observations: str, code: str) -> tuple[str, list]:
+    """What the model reads of ``code``'s cell under ``tool_observations``, and the inspections it credited."""
+    built = build(tool_observations=tool_observations)
+    ids, _ = built.reset(["Report any lesions on this slice."], [row_context(True)])
+    trajectory = built.step(ids, [""], [tool_turn(code)])[0].trajectory
+    built.close()
+    return trajectory.messages[-1].content, trajectory.info["inspections"]
+
+
+def test_sham_observations_redraw_the_cells_numbers_in_their_format_and_keep_the_codes_own_literals():
+    code = "print(140)\nprint(crop_stats(140, 190, 190, 240))"
+    real, real_reads = first_observation("real", code)
+    sham, sham_reads = first_observation("sham", code)
+    assert sham != real and re.sub(r"\d", "0", sham) == re.sub(r"\d", "0", real)
+    assert real.startswith("140\n") and sham.startswith("140\n")
+    assert sham == first_observation("sham", code)[0]
+    assert sham_reads == real_reads == [[0, "crop_stats", 140, 190, 190, 240]]
+
+
+def test_empty_observations_withhold_the_output_while_the_cell_still_runs_and_is_credited():
+    observation, reads = first_observation("empty", "print(crop_stats(140, 190, 190, 240))")
+    assert observation == environment.WITHHELD_OBSERVATION
+    assert reads == [[0, "crop_stats", 140, 190, 190, 240]]
+
+
+def test_a_withheld_observation_still_carries_the_last_turn_notice():
+    built = build(tool_observations="empty")
+    built.max_turns = 2
+    ids, _ = built.reset(["Report any lesions on this slice."], [row_context(True)])
+    step = built.step(ids, [""], [tool_turn("print(1)")])[0]
+    assert (
+        step.trajectory.messages[-1].content == f"{environment.WITHHELD_OBSERVATION}\n\n{environment.LAST_TURN_NOTICE}"
+    )
+    built.close()
+
+
+def test_tool_observations_off_the_literal_or_without_tools_are_refused():
+    with pytest.raises(ValueError, match="must be one of"):
+        build(tool_observations="shuffled")
+    with pytest.raises(ValueError, match="tools: false has none"):
+        build(tools=False, tool_observations="sham")
+    assert get_args(environment.ToolObservations) == eval_run.TOOL_OBSERVATIONS
 
 
 def test_settlement_time_is_logged_per_episode(env, monkeypatch):

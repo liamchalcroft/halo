@@ -43,6 +43,8 @@ SEALS = "sealed"
 SANDBOXES = ("confined", "bubblewrap", "local")
 # Concurrent episodes per seed: on one H200 three seeds of 24 end no request on a timeout.
 CONCURRENCY = 24
+# medimg.env.environment.ToolObservations; the contract's is ``real``.
+TOOL_OBSERVATIONS = ("real", "sham", "empty")
 
 
 def resolve_model(reference: str) -> tuple[pathlib.Path, dict[str, str]]:
@@ -119,6 +121,7 @@ def evaluate(
     concurrency: int,
     header: dict[str, Any],
     native_template: bool,
+    tool_observations: str,
 ) -> dict[str, Any]:
     """Serve the model and play ``rows`` once per seed, each seed in a spawned process. Writes the predictions,
     metrics, config and server log under ``out``; returns the metrics."""
@@ -147,6 +150,7 @@ def evaluate(
                 seed=seed,
                 rows=rows,
                 native_template=native_template,
+                tool_observations=tool_observations,
             )
             for seed in seeds
         ]
@@ -221,9 +225,18 @@ def main() -> None:
         help="exploratory, with --no-tools: serve a model outside the Qwen3.5 family on its own chat template, with "
         "no reasoning parser or thinking budget",
     )
+    parser.add_argument(
+        "--tool-observations",
+        choices=TOOL_OBSERVATIONS,
+        default="real",
+        help="exploratory unless real: what the model reads of each cell it ran, its output, the output with every "
+        "computed number redrawn (sham) or a fixed withheld notice (empty)",
+    )
     args = parser.parse_args()
     if args.native_template and not args.no_tools:
         parser.error("--native-template serves no tool-call parser: pass --no-tools")
+    if args.tool_observations != "real" and args.no_tools:
+        parser.error(f"--tool-observations {args.tool_observations} replaces tool outputs: drop --no-tools")
 
     mode = "no_tools" if args.no_tools else "tools"
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
@@ -243,6 +256,8 @@ def main() -> None:
     found = contract.deviations(terms, settings)
     if args.native_template:
         found.append("serving: the model's own chat template, no reasoning or tool-call parser, no thinking budget")
+    if args.tool_observations != "real":
+        found.append(f"tool observations: {args.tool_observations}, contract 'real'")
 
     set_dir = eval_set.resolve(args.eval_set)
     set_meta, rows = eval_set.load(set_dir)
@@ -307,6 +322,7 @@ def main() -> None:
         concurrency=args.concurrency,
         header=header,
         native_template=args.native_template,
+        tool_observations=args.tool_observations,
     )
     summary = {k: metrics[k] for k in ("validity", "throughput", "metrics", "episodes")}
     logger.info("%s", json.dumps(summary, indent=1))

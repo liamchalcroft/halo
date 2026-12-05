@@ -135,9 +135,16 @@ def build_spec(args: argparse.Namespace) -> dict:
     unknown = sorted({run["mode"] for run in runs} - set(MODES))
     if unknown:
         raise SystemExit(f"unknown mode {unknown}: one of {sorted(MODES)}")
-    if (args.limit or args.seeds or args.temperature is not None) and not args.exploratory:
+    if (args.limit or args.seeds or args.temperature is not None or args.tool_observations != "real") and not (
+        args.exploratory
+    ):
         raise SystemExit(
-            "--limit, --seeds and --temperature leave the contract: pass --exploratory to label the runs so"
+            "--limit, --seeds, --temperature and --tool-observations leave the contract: pass --exploratory to label "
+            "the runs so"
+        )
+    if args.tool_observations != "real" and any(run["mode"] == "no_tools" for run in runs):
+        raise SystemExit(
+            f"--tool-observations {args.tool_observations} replaces tool outputs: run every --run in tools"
         )
     terms = contract.load()
     if not args.exploratory:
@@ -165,6 +172,7 @@ def build_spec(args: argparse.Namespace) -> dict:
     passed += ["--final"] * args.final + ["--exploratory"] * args.exploratory
     passed += [f"--limit={args.limit}"] * bool(args.limit) + [f"--seeds={args.seeds}"] * bool(args.seeds)
     passed += [f"--temperature={args.temperature}"] * (args.temperature is not None)
+    passed += [f"--tool-observations={args.tool_observations}"] * (args.tool_observations != "real")
     return {
         "runs": runs,
         "eval_set": args.eval_set,
@@ -203,6 +211,9 @@ def add_eval_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--limit", type=int, default=0, help="exploratory only")
     parser.add_argument("--seeds", default="", help="exploratory only")
     parser.add_argument("--temperature", type=float, help="exploratory only (default: the contract's)")
+    parser.add_argument(
+        "--tool-observations", choices=eval_run.TOOL_OBSERVATIONS, default="real", help="exploratory unless real"
+    )
 
 
 def main() -> None:
