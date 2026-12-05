@@ -45,6 +45,7 @@ from medimg.env.causal_credit import (
     sham_observation,
     turn_deltas,
     validate_causal_credit,
+    verified_answer,
 )
 from medimg.env.confined_sandbox import ConfinedCellSandbox
 
@@ -155,8 +156,13 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
     the answer graded alike. ``tool_observations`` (:data:`ToolObservations`) replaces what the model reads of each
     cell it ran, a control for what the tool's output tells it. ``causal_credit: log`` scores Delta_t at settlement and
     logs it, ``train`` also writes the per-turn weights the trainer applies to positive advantages; y* is the episode's
-    own answer, or with ``causal_credit_target: gold`` the gold boxes (an ablation that puts labels into the scoring
-    forward)."""
+    own answer, with ``causal_credit_target: gold`` the gold boxes (an ablation that puts labels into the scoring
+    forward), with ``verified`` the answer's true positives alone (:func:`verified_answer`); ``own_shuffled`` scores
+    the own answer and permutes Delta_t across the search turns before weighting them, a control for where the
+    credit lands.
+    ``evidence_hint_cases`` (:data:`epistemic.EvidenceHintCases`) narrows the OPD term's ``evidence`` hint, and
+    ``sampled_hint_fraction`` shows that hint to the policy while it samples: the episodes of that share of the prompts,
+    drawn by the slice so a prompt's group is hinted whole, read it after each tool output once the gate fires."""
 
     DEFAULT_MAX_TURNS = 8
     DEFAULT_TOOL_SUCCESS_REWARD = 0.0
@@ -183,6 +189,8 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         causal_credit_temperature: float = 0.1,
         causal_credit_target: str = "own",
         tool_observations: str = "real",
+        evidence_hint_cases: str = "all",
+        sampled_hint_fraction: float = 0.0,
         **kwargs,
     ):
         require_bool(type(self).__name__, allow_unisolated_sandbox=allow_unisolated_sandbox, tools=tools)
@@ -194,6 +202,14 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             raise ValueError(
                 f"tool_observations: {tool_observations} replaces tool outputs, and tools: false has none."
             )
+        if evidence_hint_cases not in get_args(epistemic.EvidenceHintCases):
+            raise ValueError(
+                f"evidence_hint_cases must be one of {get_args(epistemic.EvidenceHintCases)}, got "
+                f"{evidence_hint_cases!r}"
+            )
+        require_finite(type(self).__name__, ge=0, le=1, sampled_hint_fraction=sampled_hint_fraction)
+        if sampled_hint_fraction and not tools:
+            raise ValueError("sampled_hint_fraction shows the hint after tool outputs, and tools: false has none.")
         validate_causal_credit(
             causal_credit, causal_credit_server_url, causal_credit_temperature, causal_credit_target, tools
         )
@@ -264,6 +280,8 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         self.causal_credit_temperature = causal_credit_temperature
         self.causal_credit_target = causal_credit_target
         self.tool_observations = tool_observations
+        self.evidence_hint_cases = evidence_hint_cases
+        self.sampled_hint_fraction = sampled_hint_fraction
         self._slices: dict[int, tuple[np.ndarray, rewards.Anatomy, bool]] = {}
         self._sessions: dict[int, SandboxSession] = {}
 
@@ -299,10 +317,15 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
     async def _credit_episode(self, post: Post, trajectory: Trajectory) -> None:
         """An answered episode with a search turn gets ``info["causal_credit"]`` (Delta_t and the weights) and the
         ``causal_*`` metrics, and under ``train`` the weights as ``TURN_ADVANTAGE_WEIGHTS_KEY``. One the server fails
-        to score keeps uniform credit and logs ``causal_scored`` 0."""
+        to score keeps uniform credit and logs ``causal_scored`` 0, and so does one whose answer holds no true positive
+        under ``causal_credit_target: verified``, which logs ``causal_verified_fallback`` 1."""
         info = trajectory.info
+        if not info.get(COMPLETED_KEY) or len(info["turn_credit"]["tokens"]) < 2:
+            return
         target = self._causal_target(trajectory)
-        if target is None or len(info["turn_credit"]["tokens"]) < 2:
+        if self.causal_credit_target == "verified":
+            info["localiser_metrics"]["causal_verified_fallback"] = float(target is None)
+        if target is None:
             return
         turn_tokens = info["turn_credit"]["tokens"]
         messages = [m.to_dict(include_thinking=True) for m in self.observation_view(trajectory.messages)]
@@ -314,27 +337,35 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             logger.warning("causal_credit: the rollout server did not score an episode (%s: %s)", type(e).__name__, e)
             metrics["causal_scored"] = 0.0
             return
+        credited = deltas
+        if self.causal_credit_target == "own_shuffled":
+            # Permuting Delta_t rather than the weights keeps the token-mass solve exact: the same scores, bounds and
+            # mass as own, each turn's weight cut from its own observation.
+            seed = zlib.crc32(f"{turn_tokens}\n{target}".encode())
+            credited = np.random.default_rng(seed).permutation(deltas).tolist()
         weights = None
         if None not in turn_tokens:
             weights = causal_turn_weights(
-                [*deltas, None], turn_tokens, len(deltas), temperature=self.causal_credit_temperature
+                [*credited, None], turn_tokens, len(deltas), temperature=self.causal_credit_temperature
             )
             metrics["causal_weight_spread"] = max(weights) - min(weights)
             if self.causal_credit == "train":
                 info[TURN_ADVANTAGE_WEIGHTS_KEY] = weights
-        info["causal_credit"] = {"delta": deltas, "weights": weights}
+        info["causal_credit"] = {"delta": deltas, "credited_delta": credited, "weights": weights}
         metrics.update(
             causal_scored=1.0, causal_delta_mean=float(np.mean(deltas)), causal_delta_std=float(np.std(deltas))
         )
 
     def _causal_target(self, trajectory: Trajectory) -> str | None:
-        """y*, or None for an episode that gave no answer to score."""
+        """y*, or None for an episode that gave no answer to score (under ``verified``, no true positive)."""
         if not trajectory.info.get(COMPLETED_KEY):
             return None
         if self.causal_credit_target == "gold":
             gold = rewards.xywh_to_xyxy(trajectory.info[CONTEXT_KEY][self.gold_field] or [])
             return answer_target(rewards.Answer(gold, np.ones(len(gold)), True))
         answer = rewards.parse_answer(trajectory.info.get("final_response", ""))
+        if answer is not None and self.causal_credit_target == "verified":
+            answer = verified_answer(answer, trajectory.info[CONTEXT_KEY][self.gold_field] or [])
         return None if answer is None else answer_target(answer)
 
     def _reset_single(self, prompt: str | list[dict[str, str]], context: dict[str, Any] | None = None) -> Trajectory:
@@ -350,9 +381,19 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
                 "lost_logs": 0,
                 "logged_regions": 0,
                 "uncredited_reads": 0,
+                "sampled_hint": self._draws_sampled_hint(trajectory),
+                "sampled_hints": [],
             }
         )
         return trajectory
+
+    def _draws_sampled_hint(self, trajectory: Trajectory) -> bool:
+        """Whether the episode is one ``sampled_hint_fraction`` hints: drawn from the slice alone, so every episode of
+        a prompt's group draws alike and a group's advantages compare episodes that read the same context."""
+        if not self.sampled_hint_fraction:
+            return False
+        images = trajectory.info[CONTEXT_KEY].get(TASK_IMAGES_KEY) or ()
+        return bool(images) and zlib.crc32(str(images[0]).encode()) < self.sampled_hint_fraction * 2**32
 
     def _slice_for(self, trajectory: Trajectory) -> tuple[np.ndarray, rewards.Anatomy, bool]:
         episode_id = trajectory.info["episode_id"]
@@ -387,9 +428,28 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
         """The cell's observation, with a notice when the episode has one turn left: the model is never told the turn
         cap otherwise, and an episode that runs past it scores nothing."""
         observation = self._shown_observation(self._run_cell(code), code)
+        hint = self._sampled_hint()
+        if hint is not None:
+            observation = f"{observation}\n\n{hint}"
         if self.active_trajectory().num_turns == self.max_turns - 1:
             observation = f"{observation}\n\n{LAST_TURN_NOTICE}"
         return observation
+
+    def _sampled_hint(self) -> str | None:
+        """For an episode :meth:`_draws_sampled_hint` drew, the ``evidence`` hint the next turn would train on were it
+        the answer turn, recorded as ``[turn, hint]`` in ``info["sampled_hints"]``; else ``None``."""
+        trajectory = self.active_trajectory()
+        info = trajectory.info
+        if not info["sampled_hint"]:
+            return None
+        turn = trajectory.num_turns - 1
+        _, anatomy, _ = self._slice_for(trajectory)
+        gold = rewards.xywh_to_xyxy(info[CONTEXT_KEY][self.gold_field] or [])
+        turns = epistemic.turn_evidence(info, turn + 2)
+        hint = epistemic.evidence_hints(gold, anatomy, turns, turn + 1, self.evidence_hint_cases)[turn + 1]
+        if hint is not None:
+            info["sampled_hints"].append([turn, hint])
+        return hint
 
     def _shown_observation(self, observation: str, code: str) -> str:
         """What the model reads of a cell's ``observation`` under ``tool_observations``; the sham is seeded by the turn
@@ -485,10 +545,28 @@ class BrainLocaliserEnvironment(NativeToolUseEnvironment):
             "weights": None if None in tokens else rewards.token_weights(credit, tokens),
         }
         hints = epistemic.epistemic_hints(
-            gold, anatomy, epistemic.turn_evidence(trajectory.info, len(assistant)), answer_turn
+            gold,
+            anatomy,
+            epistemic.turn_evidence(trajectory.info, len(assistant)),
+            answer_turn,
+            self.evidence_hint_cases,
         )
         trajectory.info[EPISTEMIC_HINTS_KEY] = hints
         trajectory.info["epistemic_metrics"] = epistemic.hint_shares(hints["evidence"])
+        if self.sampled_hint_fraction:
+            shown: list[str | None] = [None] * len(assistant)
+            for turn, hint in trajectory.info["sampled_hints"]:
+                shown[turn] = hint
+            trajectory.info["epistemic_metrics"].update(
+                {
+                    "sampled_hint_episode": float(trajectory.info["sampled_hint"]),
+                    "sampled_hint_shown": float(bool(trajectory.info["sampled_hints"])),
+                    **{
+                        name.replace("gated_", "sampled_hint_"): share
+                        for name, share in epistemic.hint_shares(shown).items()
+                    },
+                }
+            )
         # A focal_anomalies call is seen through the candidates it returned; one that found none goes uncounted.
         anomaly_turns = {turn for turn, tool, *_ in trajectory.info["returned_regions"] if tool == "focal_anomalies"}
         trajectory.info["localiser_metrics"] = {

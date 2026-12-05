@@ -8,6 +8,7 @@ import io
 import json
 import re
 import sys
+import zlib
 from typing import get_args
 
 import numpy as np
@@ -557,3 +558,110 @@ def test_an_episode_that_answers_without_searching_sends_nothing(monkeypatch):
 def test_causal_credit_without_a_server_url_is_refused():
     with pytest.raises(ValueError, match="needs causal_credit_server_url"):
         build(causal_credit="train")
+
+
+def test_the_verified_target_scores_the_answers_true_positives_alone(monkeypatch):
+    server = FakeServer(digit_logprob)
+    turns = [*CAUSAL_TURNS[:2], (answer([(300, 300, 330, 330), LESION], confidence=0.7), {"token_ids": [0] * 30})]
+    trajectory, metrics = credited(
+        monkeypatch, server, turns=turns, causal_credit="train", causal_credit_target="verified"
+    )
+    verified = answer_target(rewards.Answer(np.array([LESION], float), np.array([0.7]), True))
+    assert all(body["messages"][-1]["content"] == verified for body in chat_requests(server))
+    assert len(trajectory.info[TURN_ADVANTAGE_WEIGHTS_KEY]) == 3
+    assert metrics["outcome/causal_verified_fallback"] == 0.0
+
+
+def test_a_verified_answer_without_a_true_positive_keeps_uniform_credit_and_says_so(monkeypatch):
+    server = FakeServer(digit_logprob)
+    turns = [*CAUSAL_TURNS[:2], (answer([(300, 300, 330, 330)]), {"token_ids": [0] * 30})]
+    trajectory, metrics = credited(
+        monkeypatch, server, turns=turns, causal_credit="train", causal_credit_target="verified"
+    )
+    assert server.requests == [] and TURN_ADVANTAGE_WEIGHTS_KEY not in trajectory.info
+    assert metrics["outcome/causal_verified_fallback"] == 1.0 and "outcome/causal_scored" not in metrics
+
+
+def test_shuffled_credit_weights_the_turns_by_a_permutation_of_their_own_gaps(monkeypatch):
+    """Four search turns of distinct gaps and token counts: the weights are those of the permuted gaps, which differ
+    from the unshuffled weights, and the token mass is conserved exactly as under own."""
+    cells = ["print(crop_stats(140, 190, 190, 240))", "print(focal_anomalies())", "print(window(0.5, 0.2))"]
+    cells.append("print(crop_stats(300, 300, 330, 330))")
+    tokens = [40, 120, 60, 80]
+    turns = [("", tool_turn(cell, tokens=n)) for cell, n in zip(cells, tokens, strict=True)]
+    turns.append((answer([LESION]), {"token_ids": [0] * 30}))
+    own, _ = credited(monkeypatch, FakeServer(digit_logprob), turns=turns, causal_credit="train")
+    shuffled, metrics = credited(
+        monkeypatch, FakeServer(digit_logprob), turns=turns, causal_credit="train", causal_credit_target="own_shuffled"
+    )
+    deltas, credited_deltas = shuffled.info["causal_credit"]["delta"], shuffled.info["causal_credit"]["credited_delta"]
+    assert deltas == own.info["causal_credit"]["delta"] and len(set(deltas)) == 4
+    assert sorted(credited_deltas) == sorted(deltas) and credited_deltas != deltas
+    weights = shuffled.info[TURN_ADVANTAGE_WEIGHTS_KEY]
+    assert weights == causal_turn_weights([*credited_deltas, None], [*tokens, 30], 4, temperature=0.1)
+    assert weights != own.info[TURN_ADVANTAGE_WEIGHTS_KEY]
+    assert sum(w * n for w, n in zip(weights, tokens, strict=False)) == pytest.approx(sum(tokens))
+    assert metrics["outcome/causal_scored"] == 1.0
+
+
+def sampled_hint_episode(fraction: float, turns, lesion: bool = True, **kwargs):
+    env = build(sampled_hint_fraction=fraction, **kwargs)
+    step = run_episode(env, turns, lesion)[1]
+    env.close()
+    return step
+
+
+FOUND_TURNS = [
+    ("", tool_turn("print(threshold_regions(0.97, 1.0, min_area=50))")),
+    ("", tool_turn("print(crop_stats(10, 10, 40, 40))")),
+    (answer([LESION]), {"token_ids": [0] * 3}),
+]
+
+
+def test_a_sampled_hint_follows_each_tool_output_once_the_evidence_gate_fires():
+    step = sampled_hint_episode(1.0, FOUND_TURNS)
+    found = epistemic.evidence_hint(np.array([LESION], float), {0})
+    observations = [m.content for m in step.trajectory.messages if m.role == "tool"]
+    assert len(observations) == 2 and all(o.endswith(f"\n\n{found}") for o in observations)
+    assert step.trajectory.info["sampled_hints"] == [[0, found], [1, found]]
+    assert step.trajectory.info[EPISTEMIC_HINTS_KEY]["evidence"] == [None, None, found]
+    metrics = sampled_hint_episode(1.0, FOUND_TURNS).trajectory.info["epistemic_metrics"]
+    assert metrics["sampled_hint_episode"] == metrics["sampled_hint_shown"] == 1.0
+    assert metrics["sampled_hint_turns_complete_frac"] == pytest.approx(2 / 3)
+
+
+def test_no_sampled_hint_before_the_gate_fires_or_off_the_drawn_share():
+    unfound = [("", tool_turn("print(crop_stats(10, 10, 40, 40))")), (answer([LESION]), {"token_ids": [0] * 3})]
+    step = sampled_hint_episode(1.0, unfound)
+    assert not any(epistemic.NON_DISCLOSURE_NOTICE in m.content for m in step.trajectory.messages if m.role == "tool")
+    assert step.trajectory.info["epistemic_metrics"]["sampled_hint_shown"] == 0.0
+    off = sampled_hint_episode(0.0, FOUND_TURNS)
+    assert not any(epistemic.NON_DISCLOSURE_NOTICE in m.content for m in off.trajectory.messages if m.role == "tool")
+    assert "sampled_hint_episode" not in off.trajectory.info["epistemic_metrics"]
+
+
+def test_the_sampled_hint_is_drawn_by_the_slice_so_a_group_is_hinted_whole():
+    draw = zlib.crc32(row_context(True)[TASK_IMAGES_KEY][0].encode()) / 2**32
+    for fraction, drawn in ((draw, False), (min(draw + 1e-6, 1.0), True)):
+        for _ in range(2):
+            assert sampled_hint_episode(fraction, FOUND_TURNS).trajectory.info["sampled_hint"] is drawn
+
+
+def test_incomplete_evidence_cases_reach_the_trained_hint_and_the_sampled_one():
+    step = sampled_hint_episode(1.0, FOUND_TURNS, evidence_hint_cases="incomplete")
+    assert step.trajectory.info[EPISTEMIC_HINTS_KEY]["evidence"] == [None, None, None]
+    assert step.trajectory.info["sampled_hints"] == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"evidence_hint_cases": "partial"}, "evidence_hint_cases must be one of"),
+        ({"sampled_hint_fraction": 1.5}, "sampled_hint_fraction"),
+        ({"sampled_hint_fraction": 0.5, "tools": False}, "tools: false has none"),
+        ({"causal_credit_target": "shuffled"}, "causal_credit_target must be one of"),
+    ],
+)
+def test_hint_and_credit_settings_off_their_range_are_refused(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        build(**kwargs)

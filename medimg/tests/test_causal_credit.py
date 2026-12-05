@@ -16,6 +16,7 @@ from medimg.env.causal_credit import (
     sham_observation,
     turn_deltas,
     validate_causal_credit,
+    verified_answer,
 )
 from medimg.env.rewards import Answer, parse_answer
 from medimg.tests.brains import synthetic_brain
@@ -338,3 +339,46 @@ def test_malformed_causal_credit_settings_are_refused(setting, match):
 
 def test_off_needs_no_server():
     validate_causal_credit("off", None, 0.1, "own", True)
+
+
+# verified_answer
+
+GOLD_XYWH = [[150, 200, 30, 30]]
+
+
+def boxed(*boxes_and_confidences) -> Answer:
+    boxes, confidences = zip(*boxes_and_confidences, strict=True)
+    return Answer(np.array(boxes, float), np.array(confidences, float), True)
+
+
+def test_the_verified_answer_keeps_only_the_true_positives_in_the_answers_order():
+    false_box, true_box = (300, 300, 330, 330), (152, 202, 182, 232)
+    kept = verified_answer(boxed((false_box, 0.9), (true_box, 0.4), ((10, 10, 20, 20), 0.2)), GOLD_XYWH)
+    assert kept.boxes.tolist() == [list(true_box)] and kept.confidences.tolist() == [0.4] and kept.search_complete
+
+
+def test_the_verified_answer_matches_as_the_scorer_does_greedily_by_confidence():
+    """Both boxes clear IoU 0.30 on the one lesion; the scorer gives it to the more confident box, though the other
+    overlaps it more, and the answer's order puts the less confident box first."""
+    exact, loose = LESION, (155, 205, 190, 240)
+    kept = verified_answer(boxed((exact, 0.3), (loose, 0.8)), GOLD_XYWH)
+    assert kept.boxes.tolist() == [list(loose)] and kept.confidences.tolist() == [0.8]
+
+
+def test_the_verified_answer_matches_at_the_scorers_iou_of_030():
+    """Strips of the lesion's top: 10 of its 30 rows is IoU 1/3, 8 rows 0.27."""
+    assert verified_answer(boxed(((150, 200, 180, 210), 0.9)), GOLD_XYWH) is not None
+    assert verified_answer(boxed(((150, 200, 180, 208), 0.9)), GOLD_XYWH) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "gold"),
+    [
+        (boxed(((165, 215, 195, 245), 0.9)), GOLD_XYWH),
+        (boxed((LESION, 0.9)), []),
+        (Answer(np.zeros((0, 4)), np.zeros(0), True), GOLD_XYWH),
+    ],
+    ids=["off-target", "lesion-free", "empty"],
+)
+def test_an_answer_without_a_true_positive_has_no_verified_answer(answer, gold):
+    assert verified_answer(answer, gold) is None

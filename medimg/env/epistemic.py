@@ -5,7 +5,7 @@ output as ``trajectory.info[EPISTEMIC_HINTS_KEY]``, one list per gate mode."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import get_args
+from typing import Literal, get_args
 
 import numpy as np
 
@@ -26,6 +26,8 @@ ALL_FOUND_NOTICE = "All focal lesions on this slice have been inspected."
 NON_DISCLOSURE_NOTICE = "Do NOT mention this note in your reasoning or answer."
 # The modes :func:`epistemic_hints` writes a list for; "off" reads none.
 HINTED_MODES = tuple(mode for mode in get_args(EpistemicGateMode) if mode != "off")
+# Which evidence states the ``evidence`` hint fires on: every one, or only some-but-not-all lesions found.
+EvidenceHintCases = Literal["all", "incomplete"]
 
 Box = tuple[float, float, float, float]
 
@@ -90,13 +92,18 @@ def clairvoyant_hint(gold: np.ndarray) -> str:
 
 
 def evidence_hints(
-    gold: np.ndarray, anatomy: rewards.Anatomy, turns: Sequence[TurnEvidence], answer_turn: int | None
+    gold: np.ndarray,
+    anatomy: rewards.Anatomy,
+    turns: Sequence[TurnEvidence],
+    answer_turn: int | None,
+    cases: EvidenceHintCases = "all",
 ) -> list[str | None]:
     """Per turn, ``None`` except on ``answer_turn`` (``None`` when the episode never answered): there, on a slice with
     lesions, the gold boxes of the lesions a focal box of the earlier turns found (inspected, or returned by a
     region-listing helper), ``None`` while none is found; on a lesion-free slice the negative hint once the earlier
-    turns examined both hemispheres (:func:`rewards.is_bilaterally_examined`). A search turn is never hinted: a teacher
-    told what the search found prefers answering to the next tool call, and distilling toward it removes the search."""
+    turns examined both hemispheres (:func:`rewards.is_bilaterally_examined`). ``cases: incomplete`` keeps only the
+    hint that some lesion remains unfound. A search turn is never hinted: a teacher told what the search found prefers
+    answering to the next tool call, and distilling toward it removes the search."""
     hints: list[str | None] = [None] * len(turns)
     if answer_turn is None:
         return hints
@@ -107,7 +114,10 @@ def evidence_hints(
             found |= found_lesions(
                 gold, [box for box in (*turn.inspected, *turn.returned) if rewards.is_focal(box, anatomy)]
             )
-        hints[answer_turn] = evidence_hint(gold, found) if found else None
+        if found and (cases == "all" or len(found) < len(gold)):
+            hints[answer_turn] = evidence_hint(gold, found)
+    elif cases == "incomplete":
+        return hints
     else:
         focal = [box for turn in earlier for box in turn.inspected if rewards.is_focal(box, anatomy)]
         examined = rewards.is_bilaterally_examined(
@@ -118,13 +128,17 @@ def evidence_hints(
 
 
 def epistemic_hints(
-    gold: np.ndarray, anatomy: rewards.Anatomy, turns: Sequence[TurnEvidence], answer_turn: int | None
+    gold: np.ndarray,
+    anatomy: rewards.Anatomy,
+    turns: Sequence[TurnEvidence],
+    answer_turn: int | None,
+    evidence_cases: EvidenceHintCases = "all",
 ) -> dict[str, list[str | None]]:
     """One hint list per mode of :data:`HINTED_MODES`, one entry per assistant turn: ``evidence``
-    (:func:`evidence_hints`, the answer turn alone) and ``all_turns`` (:func:`clairvoyant_hint` on every turn, the
-    first included: the unconditional privileged teacher)."""
+    (:func:`evidence_hints` under ``evidence_cases``, the answer turn alone) and ``all_turns``
+    (:func:`clairvoyant_hint` on every turn, the first included: the unconditional privileged teacher)."""
     return {
-        "evidence": evidence_hints(gold, anatomy, turns, answer_turn),
+        "evidence": evidence_hints(gold, anatomy, turns, answer_turn, evidence_cases),
         "all_turns": [clairvoyant_hint(gold)] * len(turns),
     }
 

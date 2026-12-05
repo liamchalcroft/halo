@@ -195,3 +195,26 @@ def test_the_recorded_calls_are_read_per_turn(anatomy):
 def test_a_hint_states_facts_and_never_tells_the_turn_to_stop(text):
     lowered = text.lower()
     assert "stop" not in lowered and "conclude" not in lowered
+
+
+@pytest.mark.parametrize(
+    ("found", "hinted"),
+    [((LEFT,), True), ((LEFT, RIGHT), False)],
+    ids=["one-of-two-found", "both-found"],
+)
+def test_the_incomplete_cases_hint_only_while_some_lesion_remains_unfound(anatomy, found, hinted):
+    turns = [TurnEvidence(inspected=found), TurnEvidence()]
+    every = evidence_hints(gold(LEFT, RIGHT), anatomy, turns, 1)
+    incomplete = evidence_hints(gold(LEFT, RIGHT), anatomy, turns, 1, cases="incomplete")
+    assert every[1] is not None
+    assert incomplete == ([None, every[1]] if hinted else [None, None])
+    if hinted:
+        assert REMAINING_LESION_NOTICE in incomplete[1]
+
+
+def test_the_incomplete_cases_never_hint_a_lesion_free_slice(clean_anatomy):
+    turns = [TurnEvidence(bilateral_global=True), TurnEvidence()]
+    assert evidence_hints(gold(), clean_anatomy, turns, 1)[1] == closed(EXAMINED_NEGATIVE_HINT)
+    assert evidence_hints(gold(), clean_anatomy, turns, 1, cases="incomplete") == [None, None]
+    hints = epistemic_hints(gold(), clean_anatomy, turns, 1, evidence_cases="incomplete")
+    assert hints["evidence"] == [None, None] and hints["all_turns"][1] is not None

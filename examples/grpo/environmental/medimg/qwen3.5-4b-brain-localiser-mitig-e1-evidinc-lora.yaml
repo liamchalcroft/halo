@@ -1,0 +1,113 @@
+# E1, incomplete-evidence-only EG-SDPG: qwen3.5-4b-brain-localiser-egsdpg-lora.yaml (evidence gate, beta 0.15 held 32
+# steps then cosine to 0) with the answer-turn hint given only when earlier tools found some but not all gold lesions
+# (evidence_hint_cases: incomplete); no hint, so no distillation, on complete evidence or an examined negative.
+# On Modal (H100:2, confined local cells):
+#   modal run --detach medimg/rl/modal_grpo.py --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-mitig-e1-evidinc-lora.yaml \
+#       --run-name mitig-e1-evidinc-s1-40-qwen3.5-4b-brain-localiser --steps 40 --gpu H100 --gpus 2 --timeout-min 180
+
+# --- Model ---
+model_name_or_path: /runs/sft/brainloc-sft-ws-tf-merged-1b-qwen3.5-4b/merged
+attn_implementation: flash_attention_2
+chat_template: jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja
+force_chat_template: true
+seed: 1
+
+# --- Environment ---
+environment_type: brain_localiser
+max_turns: 8
+environment_kwargs:
+  gold_field: boxes
+  outcome_weight: 0.98
+  evidence_weight: 0.02
+  # Training only (the eval contract keeps its own): no credit for an empty answer on a slice whose hemispheres
+  # went unexamined, so answering empty on the first turn is no shortcut on lesion-free slices.
+  unexamined_negative_credit: 0.0
+  evidence_hint_cases: incomplete
+  # Each cell a process as an unprivileged uid of its own (medimg.env.confined_sandbox): no groups, capabilities or
+  # sockets, an empty environment, 512 MiB of address space; the HF job closes the inputs (gold boxes), caches and
+  # checkout to every uid but root. Needs a root launcher that locks its host: HF Jobs (bubblewrap does not run there).
+  # On Modal, use sandbox_backend: modal without sandbox_options.
+  sandbox_backend: local
+  sandbox_options:
+    drop_privileges: true
+rewards:
+  - source: environment
+
+# --- Rollouts ---
+rollout_server_url: "http://127.0.0.1:8000"
+rollout_connection_timeout: 600.0
+# One actor per rollout: a step's 16 episodes run in one wave.
+rollout_actor_budget: 16
+rollout_temperature: 1.0
+rollout_max_tokens: 1536
+rollout_max_thinking_tokens: 1024
+rollout_max_episode_tokens: 8192
+request_timeout: 120.0
+episode_timeout: 360.0
+# Each round rolls out while the one before it trains, one round stale (the IS ratio corrects it).
+enable_prefetch: true
+train_on_sampled_tokens: true
+# The IS weight from the loss forward's detached log-probs: no separate no-grad recompute pass over the round.
+loss_forward_importance_weights: true
+
+# --- Dataset ---
+dataset:
+- /runs/datasets/brain_v3b_localiser_train.jsonl
+test_size: 0.01
+images_field: image
+context_fields: [boxes]
+
+# --- GRPO (4 prompts x 4 generations per step: 1 row x 16 accumulation steps = 16 completions) ---
+num_generations: 4
+beta: 0.0
+scale_rewards: none
+use_maxrl: true
+use_chunked_grpo_logprobs: true
+
+# --- Epistemic OPD term (the environment writes trajectory.info["epistemic_hints"]) ---
+# beta 0.15 (sdpg_beta_base), held to the last fifth of max_steps and decayed to 0 along a cosine, reverse KL.
+epistemic_gate_mode: evidence
+sdpg_beta_base: 0.15
+
+# 1 row per micro-batch: the chunked log-probs forward one row per backbone call only there, so a larger batch pays
+# every row at its widest row's width.
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 16
+learning_rate: 2.0e-05
+lr_scheduler_type: constant
+warmup_steps: 0
+max_steps: 40  # beta holds for 32 steps and decays to 0 over the last 8
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+# --- Output ---
+output_dir: checkpoints/env-grpo-qwen3.5-4b-brain-localiser-egsdpg-lora
+eval_strategy: "no"
+save_strategy: steps
+save_steps: 20
+# With the optimizer state: a later stage continues from step 40 rather than rerunning it.
+save_only_model: false
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+log_phase_times: true
+report_to: none
+log_completions: true
+save_completions: true
+num_completions_to_print: 2
+
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- in_proj_qkv
+- in_proj_z
+- out_proj
+- gate_proj
+- up_proj
+- down_proj

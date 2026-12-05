@@ -16,9 +16,11 @@ import aiohttp
 import numpy as np
 
 from medimg.env import rewards
+from medimg.eval import nova_scorer
 
 CausalCreditMode = Literal["off", "log", "train"]
-CausalCreditTarget = Literal["own", "gold"]
+# y* and how Delta_t reaches the turns: "own_shuffled" scores "own" and permutes Delta_t across the search turns.
+CausalCreditTarget = Literal["own", "gold", "verified", "own_shuffled"]
 WEIGHT_BOUNDS = (0.5, 1.5)
 # Seconds per scoring request: a prefill of one context, queued behind the server's rollouts.
 REQUEST_TIMEOUT = 120.0
@@ -68,6 +70,23 @@ def answer_target(answer: rewards.Answer) -> str:
         for box, confidence in zip(answer.boxes.tolist(), answer.confidences.tolist(), strict=True)
     ]
     return f"```json\n{json.dumps({'boxes': boxes, 'search_complete': answer.search_complete})}\n```"
+
+
+def verified_answer(answer: rewards.Answer, gold_xywh: Sequence[Sequence[float]]) -> rewards.Answer | None:
+    """``answer`` restricted to its true positives under the scorer's matching (:func:`nova_scorer.match_image`, greedy
+    by confidence at IoU 0.30), in the answer's order; ``None`` when it has none. The y* of ``causal_credit_target:
+    verified``: a turn earns credit only for moving the policy toward the boxes that are right."""
+    predictions = [
+        nova_scorer.Prediction(tuple(box), confidence)
+        for box, confidence in zip(answer.boxes.tolist(), answer.confidences.tolist(), strict=True)
+    ]
+    # match_image ranks the predictions by this stable sort; its true_positive rows follow that rank.
+    order = np.argsort(-answer.confidences, kind="stable")
+    true_positive = np.zeros(len(predictions), bool)
+    true_positive[order] = nova_scorer.match_image(predictions, gold_xywh).true_positive[:, 0]
+    if not true_positive.any():
+        return None
+    return rewards.Answer(answer.boxes[true_positive], answer.confidences[true_positive], answer.search_complete)
 
 
 def _bounded_mass_scale(scores: np.ndarray, n: np.ndarray, low: float, high: float) -> np.ndarray:
