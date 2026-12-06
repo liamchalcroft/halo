@@ -168,6 +168,15 @@ def test_an_exploratory_eval_passes_its_seeds_and_temperature_to_every_run(launc
     assert argv[argv.index("--temperature=1.0") - 1] == "--seeds=0,1"
 
 
+def test_an_exploratory_eval_passes_a_models_own_sampler_to_every_run(launched, monkeypatch):
+    monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/"))
+    sampler = ["--temperature", "1.0", "--top-p", "0.95", "--top-k", "64"]
+    parse(hf_eval, [*EVAL_RUNS, *EVAL_SET, "--exploratory", *sampler, "--dry-run"], monkeypatch)
+    spec = job_spec(hf_command(launched)[0])
+    argv = hf_eval._eval_argv(spec, spec["runs"][0], None)
+    assert {"--temperature=1.0", "--top-p=0.95", "--top-k=64"} <= set(argv)
+
+
 def test_an_exploratory_eval_passes_its_tool_observations_to_every_run(launched, monkeypatch):
     monkeypatch.setattr(hf_jobs, "volume_exists", lambda path: not path.startswith("/runs/eval/"))
     runs = ["--run", "a", "m", "tools", "--run", "b", "n", "tools"]
@@ -210,6 +219,8 @@ def test_an_eval_under_the_contract_passes_no_prompt_variant(launched, monkeypat
         (["--run", "a", "m", "tools", "--limit", "10"], "--exploratory"),
         (["--run", "a", "m", "tools", "--seeds", "0"], "--exploratory"),
         (["--run", "a", "m", "tools", "--temperature", "1.0"], "--exploratory"),
+        (["--run", "a", "m", "tools", "--top-k", "64"], "--exploratory"),
+        (["--run", "a", "m", "tools", "--top-p", "0.9"], "--exploratory"),
         (["--run", "a", "m", "tools", "--sandbox", "local"], "sandbox"),
         (["--run", "a", "m", "tools", "--tool-observations", "sham"], "--exploratory"),
         (["--run", "a", "m", "no_tools", "--tool-observations", "empty", "--exploratory"], "every --run in tools"),
