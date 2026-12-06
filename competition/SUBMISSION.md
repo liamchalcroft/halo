@@ -53,9 +53,12 @@ evaluation only.
 
 ## Limits
 
-2D slices only. The White Circle term's effect on localisation depends on the training seed: NOVA mAP30 moves +5.67 at
-seed 3 and -4.92 at seed 4. Its reduction of diagnosis statements replicated at both seeds. Small lesions are often missed. Not a
-medical device.
+2D slices only, trained on axial slices. The larger tool dependence after RL rests on one training run; two repeats of
+the stage-1 recipe, on different GPUs, did not show it. The White Circle term's effect on localisation depends on the
+training seed: NOVA mAP30 moves +5.67 at seed 3 and -4.92 at seed 4. Its reduction of diagnosis statements replicated
+at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same
+slices and MedGemma 2 26B-A4B localise better. Small lesions are often missed: test recall at IoU 0.30 is 3.3% for
+lesions under 0.5% of the frame. Not a medical device.
 
 ## Acknowledgment
 
