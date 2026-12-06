@@ -231,12 +231,13 @@ def _tail_logprobs(entries: list[dict | None], tail: list[int]) -> list[float]:
     return [float(next(iter(row.values()))["logprob"]) for row in rows]
 
 
-async def turn_deltas(
+async def turn_token_logprobs(
     post: Post, messages: list[dict], tools: list[dict] | None, target: str, request_fields: dict
-) -> list[float]:
-    """Delta_t per search turn of a finished episode, ``messages`` being its engine view (system to answer) and
-    ``target`` y*. Each context is scored with y* as a closing assistant turn through the chat route's
-    ``prompt_logprobs``, ``request_fields`` (the episode's reasoning level) laid under the scoring fields."""
+) -> tuple[list[int], list[list[float]], list[list[float]]]:
+    """y*'s token ids and, per search turn of a finished episode, the log-prob of each of y*'s tokens after the real
+    and after the sham observations, ``messages`` being its engine view (system to answer) and ``target`` y*. Each
+    context is scored with y* as a closing assistant turn through the chat route's ``prompt_logprobs``,
+    ``request_fields`` (the episode's reasoning level) laid under the scoring fields."""
     tail = (await post("/tokenize", {"prompt": target, "add_special_tokens": False}))["tokens"]
 
     async def answer_logprobs(context: list[dict]) -> list[float]:
@@ -255,7 +256,16 @@ async def turn_deltas(
 
     pairs = counterfactual_contexts(messages)
     scored = await asyncio.gather(*(answer_logprobs(context) for pair in pairs for context in pair))
-    return [answer_logprob_gap(scored[2 * t], scored[2 * t + 1]) for t in range(len(pairs))]
+    return tail, scored[0::2], scored[1::2]
+
+
+async def turn_deltas(
+    post: Post, messages: list[dict], tools: list[dict] | None, target: str, request_fields: dict
+) -> list[float]:
+    """Delta_t per search turn of a finished episode: the gap of y*'s per-token means that
+    :func:`turn_token_logprobs` scores."""
+    _, real, sham = await turn_token_logprobs(post, messages, tools, target, request_fields)
+    return [answer_logprob_gap(r, s) for r, s in zip(real, sham, strict=True)]
 
 
 async def probe_turn_deltas(

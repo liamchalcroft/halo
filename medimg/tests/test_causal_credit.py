@@ -15,6 +15,7 @@ from medimg.env.causal_credit import (
     row_advantages,
     sham_observation,
     turn_deltas,
+    turn_token_logprobs,
     validate_causal_credit,
     verified_answer,
 )
@@ -292,6 +293,28 @@ def test_each_search_turn_scores_the_gap_its_own_observation_makes():
         assert (body["prompt_logprobs"], body["max_tokens"], body["reasoning_effort"]) == (0, 1, "low")
         assert body["add_generation_prompt"] is False and body["continue_final_message"] is True
         assert body["tools"] == TOOLS
+
+
+def test_token_logprobs_keep_each_token_per_turn_and_their_mean_gap_is_delta():
+    class PerToken(FakeServer):
+        async def post(self, path, body):
+            reply = await super().post(path, body)
+            if "prompt_logprobs" in reply:
+                rows = reply["prompt_logprobs"][-len(TAIL) :]
+                for k, row in enumerate(rows):
+                    row[next(iter(row))]["logprob"] += 0.01 * k
+            return reply
+
+    tokens, real, sham = asyncio.run(
+        turn_token_logprobs(PerToken(real_observation_logprob).post, EPISODE, TOOLS, "y*", {})
+    )
+    assert tokens == TAIL
+    assert [len(r) for r in real] == [len(s) for s in sham] == [len(TAIL), len(TAIL)]
+    assert real[0] == pytest.approx([-0.7, -0.69, -0.68]) and sham[0] == pytest.approx([-1.0, -0.99, -0.98])
+    assert [answer_logprob_gap(r, s) for r, s in zip(real, sham, strict=True)] == pytest.approx(
+        asyncio.run(turn_deltas(PerToken(real_observation_logprob).post, EPISODE, TOOLS, "y*", {}))
+    )
+    assert [np.mean(r) - np.mean(s) for r, s in zip(real, sham, strict=True)] == pytest.approx([0.3, 0.1])
 
 
 def test_the_sham_replaces_only_turn_ts_observations_and_keeps_the_action_echo():
