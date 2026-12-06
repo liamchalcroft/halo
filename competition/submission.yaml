@@ -76,7 +76,7 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "mAP30 on the held-out brain_v3b test split (1171 slices, 312 patients), tools mode"
+  metric: "mAP30 on the brain_v3b test split (1171 slices, 312 patients), tools mode; 27 test patients also appear in training under a second MSD case id, see the clean-subset point"
   unit: "average precision at IoU 0.30, percent"
   baseline: 0.21
   value: 32.07
@@ -90,6 +90,7 @@ result:
   points:
     - {label: "brain_v3b test, tools, mAP30", baseline: 0.21, value: 32.07}
     - {label: "brain_v3b test, tools, mAP50", baseline: 0.11, value: 17.56}
+    - {label: "brain_v3b test without the 27 patients also in training (1063 slices, 285 patients), tools, mAP30", baseline: 0.20, value: 30.90}
     - {label: "brain_v3b test, lesion-free IXI slices with any box, percent (lower is better)", baseline: 4.8, value: 8.7}
     - {label: "NOVA external, tools, mAP30", baseline: 0.02, value: 26.24}
     - {label: "NOVA external, tools, mAP50", baseline: 0.0, value: 11.46}
