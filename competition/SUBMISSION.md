@@ -47,7 +47,17 @@ One H200, about 30 minutes for all three sampling seeds, as root in the public H
 `/workspace` and no credential; `--seeds 0` runs one seed. `MODEL=Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`
 scores the base model, and `--split nova` scores NOVA. With `VLLM_SERVER_URL` set, the eval uses a server started
 beforehand from the checkout's root with the line `python3 -m medimg.eval.reproduce --print-server-command --model
-"$MODEL"` prints (the public `halo:vllm-0.32.0` image under the contract's serving flags).
+"$MODEL"` prints (the public `halo:vllm-0.32.0` image under the contract's serving flags). That line publishes the
+server on the host's loopback port 8000 only. With `VLLM_API_KEY` set when printing and when scoring, the line hands
+the key to the server by name (never by value) and the eval sends it as `Authorization: Bearer`.
+
+Fresh items: `medimg.data.fresh_items` cuts a new external set from SOOP and IXI patients brain_v3b never used (CPU,
+about 140 s for 200 slices, needs `nibabel` and `scipy`), and `--split fresh` scores it as NOVA is scored:
+
+```bash
+python3 -m medimg.data.fresh_items --out /tmp/fresh --n 200 --seed 1
+python3 -m medimg.eval.reproduce --model ${MODEL:-liamchalcroft/brainloc-qwen3.5-4b} --split fresh --eval-set /tmp/fresh --out /tmp/brainloc-fresh
+```
 
 Training (`run.command`): `python3 -m medimg.rl.retrain`, as root in the Hopper image from `/workspace` on two GPUs,
 with `WHITECIRCLE_API_KEY` set for the last stage. It replays the four recorded stages from Qwen/Qwen3.5-4B with every

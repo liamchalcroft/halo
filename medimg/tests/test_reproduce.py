@@ -73,6 +73,41 @@ def test_a_vllm_url_is_passed_on_as_the_eval_runs_server(split):
     assert not any(a.startswith("--server-url") for a in reproduce.eval_argv(args(split=split), "set"))
 
 
+def test_a_fresh_set_under_the_contract_is_neither_final_nor_exploratory():
+    argv = reproduce.eval_argv(args(split="fresh"), "/tmp/fresh-set")
+    assert "--final" not in argv and "--exploratory" not in argv
+    assert argv[argv.index("--eval-set") + 1] == "/tmp/fresh-set"
+    assert argv[argv.index("--run-id") + 1] == "fresh-tools"
+
+
+def test_a_fresh_subset_on_one_seed_is_labelled_exploratory():
+    argv = reproduce.eval_argv(args(split="fresh", seeds="0", limit=16), "set")
+    assert "--exploratory" in argv and "--seeds=0" in argv and "--limit=16" in argv and "--final" not in argv
+
+
+def test_an_api_key_reaches_eval_run_as_a_file_never_as_a_value(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "s3cret-value")
+    argv = reproduce.eval_argv(args(vllm_url="http://127.0.0.1:8000"), "set")
+    assert "--server-api-key-file=/tmp/out/.vllm-api-key" in argv
+    assert not any("s3cret-value" in a for a in argv)
+    monkeypatch.delenv("VLLM_API_KEY")
+    assert not any(
+        a.startswith("--server-api-key-file") for a in reproduce.eval_argv(args(vllm_url="http://x"), "set")
+    )
+
+
+def test_the_docker_line_publishes_on_loopback_only():
+    line = reproduce.server_line("org/model")
+    assert " -p 127.0.0.1:8000:8000 " in line and " -p 8000:8000 " not in line
+
+
+def test_the_docker_line_passes_an_api_key_by_name_only(monkeypatch):
+    assert "VLLM_API_KEY" not in reproduce.server_line("org/model")
+    monkeypatch.setenv("VLLM_API_KEY", "s3cret-value")
+    line = reproduce.server_line("org/model")
+    assert " -e VLLM_API_KEY " in line and "s3cret-value" not in line and "--api-key" not in line
+
+
 def test_the_docker_line_serves_the_contracts_server_from_its_image():
     line = reproduce.server_line("org/model@abc123")
     eval_run._require_serving(contract.load(), line)
@@ -95,12 +130,18 @@ def test_the_in_image_server_command_is_unchanged():
 
 @pytest.fixture
 def server():
-    """A stand-in for vLLM's /health and /v1/models on a local port; ``served`` sets what /v1/models lists."""
+    """A stand-in for vLLM's /health and /v1/models on a local port: ``served`` sets what /v1/models lists, and
+    /v1/models answers 401 unless the request carries ``Bearer <key>``, as vLLM started with an API key does."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         served: list[dict] = []
+        key = "EMPTY"
 
         def do_GET(self):
+            if self.path != "/health" and self.headers.get("Authorization") != f"Bearer {self.key}":
+                self.send_response(401)
+                self.end_headers()
+                return
             body = b"" if self.path == "/health" else json.dumps({"data": self.served}).encode()
             self.send_response(200)
             self.end_headers()
@@ -121,7 +162,7 @@ HUB = {"model": "org/model", "revision": "abc"}
 def test_an_external_server_serving_the_model_at_the_contracts_context_is_accepted(server):
     handler, url = server
     handler.served = [{"id": "student", "root": "org/model", "max_model_len": 16384}]
-    info = eval_run.external_server(url, "student", 16384, HUB, 10)
+    info = eval_run.external_server(url, "student", 16384, HUB, 10, "EMPTY")
     assert info["served_model"] == "org/model" and info["max_model_len"] == 16384 and "unverified" in info
 
 
@@ -137,18 +178,21 @@ def test_an_external_server_off_the_contract_is_refused(server, served, match):
     handler, url = server
     handler.served = [served]
     with pytest.raises(SystemExit, match=match):
-        eval_run.external_server(url, "student", 16384, HUB, 10)
+        eval_run.external_server(url, "student", 16384, HUB, 10, "EMPTY")
 
 
 def test_a_local_model_directory_skips_the_repository_check(server):
     handler, url = server
     handler.served = [{"id": "student", "root": "/models/x", "max_model_len": 16384}]
-    assert eval_run.external_server(url, "student", 16384, {"model": "/models/x"}, 10)["served_model"] == "/models/x"
+    assert (
+        eval_run.external_server(url, "student", 16384, {"model": "/models/x"}, 10, "EMPTY")["served_model"]
+        == "/models/x"
+    )
 
 
 def test_an_external_server_that_never_answers_is_refused():
     with pytest.raises(SystemExit, match="did not answer"):
-        eval_run.external_server("http://127.0.0.1:9", "student", 16384, HUB, 0)
+        eval_run.external_server("http://127.0.0.1:9", "student", 16384, HUB, 0, "EMPTY")
 
 
 def test_the_native_template_drops_the_students_template_and_parsers():
@@ -191,3 +235,11 @@ def test_a_release_whose_rows_differ_from_the_reported_set_is_refused(tmp_path, 
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda *a, **k: str(hf))
     with pytest.raises(SystemExit, match="not the reported NOVA set"):
         eval_set.build_nova_hub(tmp_path / "set")
+
+
+def test_an_external_server_with_an_api_key_is_sent_it(server):
+    handler, url = server
+    handler.served, handler.key = [{"id": "student", "root": "org/model", "max_model_len": 16384}], "k-1"
+    assert eval_run.external_server(url, "student", 16384, HUB, 10, "k-1")["served_model"] == "org/model"
+    with pytest.raises(SystemExit, match="refused the API key"):
+        eval_run.external_server(url, "student", 16384, HUB, 10, "EMPTY")

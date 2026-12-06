@@ -132,7 +132,12 @@ finetune:
   # MODEL=Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a scores the base model. --seeds 0 (or any list) runs
   # one seed of the contract run (all three by default, about 30 min on one H200). With VLLM_SERVER_URL (or --vllm-url)
   # set, the eval uses that server instead of starting vLLM in this image; start it with the line that
-  # `python3 -m medimg.eval.reproduce --print-server-command --model "$MODEL"` prints (public vllm-0.32.0 image).
+  # `python3 -m medimg.eval.reproduce --print-server-command --model "$MODEL"` prints (public vllm-0.32.0 image,
+  # published on the host's loopback port 8000 only). With VLLM_API_KEY set, that line passes it to the server by name
+  # and the eval sends it as a bearer token.
+  # Fresh items (an external set from SOOP and IXI patients brain_v3b never used; CPU, about 140 s; nibabel, scipy):
+  #   python3 -m medimg.data.fresh_items --out /tmp/fresh --n 200 --seed 1
+  #   python3 -m medimg.eval.reproduce --model ${MODEL:-liamchalcroft/brainloc-qwen3.5-4b} --split fresh --eval-set /tmp/fresh --out /tmp/brainloc-fresh
   eval_data: "liamchalcroft/brainloc-brain-v3b-test (held-out test, private until the final submission); c-i-ber/Nova@ff1a4ae4, read from its official repository, never redistributed"
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup

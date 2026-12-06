@@ -82,6 +82,7 @@ class SeedPass:
     tool_observations: str = "real"
     box_convention: str = "pixel_xy"
     scope_instruction: bool = False
+    api_key: str = "EMPTY"
 
 
 class _TimeoutCountingTransport(httpx.AsyncHTTPTransport):
@@ -192,7 +193,7 @@ def play_seed(job: SeedPass) -> tuple[dict[str, Any], list[dict[str, Any]], int]
             training.rollout_config(env), model_name=job.served_name, min_p=0.0, repetition_penalty=1.0, **job.sampler
         )
         _require_budgets(job, rollout)
-        client = build_openai_client(base_url=f"{job.server_url}/v1", api_key_override="EMPTY").with_options(
+        client = build_openai_client(base_url=f"{job.server_url}/v1", api_key_override=job.api_key).with_options(
             http_client=DefaultAsyncHttpxClient(transport=_TimeoutCountingTransport())
         )
         examples = [

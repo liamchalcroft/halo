@@ -28,6 +28,7 @@ import pathlib
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
@@ -101,7 +102,7 @@ def _require_serving(terms: dict[str, Any], server_cmd: str) -> None:
 
 
 def external_server(
-    url: str, served_name: str, max_model_len: int, model_id: dict[str, str], timeout_s: float
+    url: str, served_name: str, max_model_len: int, model_id: dict[str, str], timeout_s: float, api_key: str
 ) -> dict:
     """What can be checked of a vLLM server started outside this process (``--server-url``): it answers /health within
     ``timeout_s``, serves ``served_name`` at the contract's context length and, for a Hub model, that repository.
@@ -116,8 +117,14 @@ def external_server(
             if time.monotonic() > deadline:
                 raise SystemExit(f"{url}/health did not answer in {timeout_s:.0f}s") from None
             time.sleep(5)
-    with urllib.request.urlopen(f"{url}/v1/models", timeout=30) as response:
-        served = json.load(response)["data"]
+    request = urllib.request.Request(f"{url}/v1/models", headers={"Authorization": f"Bearer {api_key}"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            served = json.load(response)["data"]
+    except urllib.error.HTTPError as error:
+        if error.code != 401:
+            raise
+        raise SystemExit(f"{url} refused the API key (401): set VLLM_API_KEY to the key it was started with") from None
     entry = next((m for m in served if m["id"] == served_name), None)
     if entry is None:
         raise SystemExit(
@@ -161,6 +168,7 @@ def evaluate(
     box_convention: str,
     scope_instruction: bool,
     server_url: str | None = None,
+    api_key: str = "EMPTY",
 ) -> dict[str, Any]:
     """Serve the model (or use the server already at ``server_url``) and play ``rows`` once per seed, each seed in a
     spawned process. Writes the predictions, metrics, config and any server log under ``out``; returns the metrics."""
@@ -196,6 +204,7 @@ def evaluate(
                 tool_observations=tool_observations,
                 box_convention=box_convention,
                 scope_instruction=scope_instruction,
+                api_key=api_key,
             )
             for seed in seeds
         ]
@@ -262,6 +271,11 @@ def main() -> None:
         default=os.environ.get("VLLM_SERVER_URL") or None,
         help="a vLLM server already serving the model as 'student' from the launch line that "
         "`python3 -m medimg.eval.reproduce --print-server-command` prints (default: $VLLM_SERVER_URL; unset: start one)",
+    )
+    parser.add_argument(
+        "--server-api-key-file",
+        type=pathlib.Path,
+        help="with --server-url: a root-only file holding the server's API key, read once and deleted",
     )
     terms = contract.load()
     sampling = terms["sampling"]
@@ -355,8 +369,12 @@ def main() -> None:
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} exists and is not empty: pick another --run-id")
     model_dir, model_id = resolve_model(args.model)
+    api_key = "EMPTY"
+    if args.server_api_key_file:
+        api_key = args.server_api_key_file.read_text().strip()
+        args.server_api_key_file.unlink()
     server_info = (
-        external_server(args.server_url, SERVED_NAME, terms["budgets"]["max_model_len"], model_id, 1200)
+        external_server(args.server_url, SERVED_NAME, terms["budgets"]["max_model_len"], model_id, 1200, api_key)
         if args.server_url
         else None
     )
@@ -413,6 +431,7 @@ def main() -> None:
         box_convention=args.box_convention,
         scope_instruction=args.scope_instruction,
         server_url=args.server_url,
+        api_key=api_key,
     )
     summary = {k: metrics[k] for k in ("validity", "throughput", "metrics", "episodes")}
     logger.info("%s", json.dumps(summary, indent=1))

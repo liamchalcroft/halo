@@ -3,13 +3,15 @@ on one GPU with no credential: the model and eval set come from the Hub without 
 medimg.eval.eval_run's metrics (and medimg.eval.paired's difference from an earlier run) land in --out. Run it as root
 in the Halo image, from the checkout at /workspace:
 
-    python3 -m medimg.eval.reproduce --model <hub id[@revision] or dir> --split test|nova --out <dir> \\
+    python3 -m medimg.eval.reproduce --model <hub id[@revision] or dir> --split test|nova|fresh --out <dir> \\
         [--no-tools [--native-template]] [--seeds 0,1,2] [--limit N] [--paired-with <an earlier run's --out>] \\
         [--vllm-url http://host:8000]
 
 vLLM runs inside this process's image unless --vllm-url (or $VLLM_SERVER_URL) names a server already started from the
-public vLLM image with the line ``--print-server-command --model <same model>`` prints. On the test split any seed
-list is a rerun of the contract run (seeds recorded); every other term of the contract holds.
+public vLLM image with the line ``--print-server-command --model <same model>`` prints; with $VLLM_API_KEY set, the
+line passes it to the server by name and the eval sends it. On the test split any seed list is a rerun of the contract
+run (seeds recorded); every other term of the contract holds. ``fresh`` scores the external set medimg.data.fresh_items
+wrote (--eval-set), as NOVA is scored.
 """
 
 import argparse
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 # number used.
 TEST_SET = "liamchalcroft/brainloc-brain-v3b-test@3f26396660c46bd0c0f5fb67a2c8dac959e46ebf"
 NOVA_SET_DIR = "nova-eval-set"
+API_KEY = "VLLM_API_KEY"
 
 
 def run_id(split: str, no_tools: bool, seeds: list[int] | None = None) -> str:
@@ -37,6 +40,11 @@ def run_id(split: str, no_tools: bool, seeds: list[int] | None = None) -> str:
     holds a judge's seed-by-seed runs side by side."""
     name = f"{split}-{'no_tools' if no_tools else 'tools'}"
     return name if seeds is None else f"{name}-seeds{'_'.join(map(str, seeds))}"
+
+
+def api_key_path(out: pathlib.Path) -> pathlib.Path:
+    """Where the server's API key waits, root-only, for eval_run, which starts with no credential in its environment."""
+    return pathlib.Path(out) / ".vllm-api-key"
 
 
 def _seeds(args: argparse.Namespace) -> list[int]:
@@ -50,14 +58,14 @@ def _rerun_seeds(args: argparse.Namespace) -> list[int] | None:
 
 def eval_argv(args: argparse.Namespace, eval_set_ref: str) -> list[str]:
     """medimg.eval.eval_run's command for ``args``: the test split as the model's --final run (on any seeds, recorded),
-    NOVA as an external set with any seed list or subset off the contract labelled exploratory; refuses a test run
-    that is otherwise off the contract."""
+    NOVA or a fresh set as an external set with any seed list or subset off the contract labelled exploratory; refuses
+    a test run that is otherwise off the contract."""
     seeds = _seeds(args)
     if args.split == "test" and (args.limit or args.native_template):
         raise SystemExit(
             "the test split runs whole, on the contract's serving: pass --limit or --native-template with --split nova"
         )
-    off_contract = args.split == "nova" and (
+    off_contract = args.split != "test" and (
         seeds != contract.load()["sampling"]["seeds"] or bool(args.limit) or args.native_template
     )
     argv = [
@@ -77,6 +85,7 @@ def eval_argv(args: argparse.Namespace, eval_set_ref: str) -> list[str]:
     argv += ["--final"] * (args.split == "test")
     argv += [f"--seeds={','.join(map(str, seeds))}"] * (_rerun_seeds(args) is not None)
     argv += [f"--server-url={args.vllm_url}"] * bool(args.vllm_url)
+    argv += [f"--server-api-key-file={api_key_path(args.out)}"] * bool(args.vllm_url and os.environ.get(API_KEY))
     if off_contract:
         argv += ["--exploratory", f"--seeds={','.join(map(str, seeds))}", f"--limit={args.limit}"]
     return argv
@@ -85,7 +94,9 @@ def eval_argv(args: argparse.Namespace, eval_set_ref: str) -> list[str]:
 def server_line(model: str) -> str:
     """The contract's vLLM server for ``model`` (served as eval_run's ``student``), started from the public vLLM image
     with this checkout mounted for the chat template; run it from the checkout's root."""
-    return vllm_server.docker_serve_line(model, eval_run.SERVED_NAME, contract.load()["budgets"]["max_model_len"])
+    return vllm_server.docker_serve_line(
+        model, eval_run.SERVED_NAME, contract.load()["budgets"]["max_model_len"], api_key=bool(os.environ.get(API_KEY))
+    )
 
 
 def _commit() -> str:
@@ -97,7 +108,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[reproduce] %(asctime)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--model", required=True, help="a public Hub model id (repo[@revision]) or a local directory")
-    parser.add_argument("--split", choices=("test", "nova"))
+    parser.add_argument("--split", choices=("test", "nova", "fresh"))
     parser.add_argument("--out", type=pathlib.Path, help="a directory only root may read (under /tmp)")
     parser.add_argument("--no-tools", action="store_true", help="one turn, no tool schema: the direct-grounding arm")
     parser.add_argument("--seeds", default=",".join(map(str, contract.load()["sampling"]["seeds"])))
@@ -126,6 +137,8 @@ def main() -> None:
         return
     if args.split is None or args.out is None:
         parser.error("--split and --out are required")
+    if args.split == "fresh" and not args.eval_set:
+        parser.error("--split fresh scores the set medimg.data.fresh_items wrote: pass its directory as --eval-set")
     if pathlib.Path("/workspace") != contract.REPO:
         raise SystemExit(f"the checkout is at {contract.REPO}: the contract's server command reads it at /workspace")
     if os.geteuid() != 0:
@@ -139,6 +152,9 @@ def main() -> None:
         reference = str(nova)
     else:
         reference = args.eval_set or TEST_SET
+    if args.vllm_url and os.environ.get(API_KEY):
+        with os.fdopen(os.open(api_key_path(args.out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(os.environ[API_KEY])
     argv = eval_argv(args, reference)
     logger.info("eval: %s", " ".join(argv))
     code = subprocess.run(argv, env={**os.environ, "HALO_EVAL_COMMIT": _commit()}, cwd=contract.REPO).returncode

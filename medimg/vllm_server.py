@@ -92,18 +92,21 @@ def serve_command(model: str, served_name: str, max_model_len: int = 8192, nativ
     )
 
 
-def docker_serve_line(model: str, served_name: str, max_model_len: int, checkout: str = "$PWD") -> str:
+def docker_serve_line(model: str, served_name: str, max_model_len: int, api_key: bool, checkout: str = "$PWD") -> str:
     """The same server as :func:`serve_command`, started in the public vLLM image itself rather than laid out in the
     trainer image: the image's own vLLM, patches and environment, the checkout mounted read-only at /workspace for
-    the chat template, listening on port 8000 of the host. ``model`` may pin a Hub revision as ``repo@revision``."""
+    the chat template. It listens on all of the container's interfaces and is published on the host's loopback port
+    8000 only. With ``api_key`` the container takes VLLM_API_KEY from the caller's environment by name (vLLM's
+    environment form of --api-key), so the value never appears on a command line. ``model`` may pin a Hub revision as
+    ``repo@revision``."""
     repo, _, revision = model.partition("@")
     env = {k: v for k, v in server_env().items() if k.startswith(("VLLM_", "PYTHONPATH", "PYTHONHASHSEED"))}
-    flags = " ".join(f"-e {k}={v}" for k, v in env.items())
+    flags = " ".join(f"-e {k}={v}" for k, v in env.items()) + (" -e VLLM_API_KEY" if api_key else "")
     args = serve_args(repo, served_name, max_model_len, host="0.0.0.0") + (
         f" --revision {revision}" if revision else ""
     )
     return (
-        f"docker run --rm --gpus all --ipc=host -p 8000:8000 -v {checkout}:/workspace:ro {flags} "
+        f"docker run --rm --gpus all --ipc=host -p 127.0.0.1:8000:8000 -v {checkout}:/workspace:ro {flags} "
         f"--entrypoint python3 {VLLM_IMAGE} -c 'import sys; from vllm.entrypoints.cli.main import main; "
         f'sys.argv = ["vllm", *sys.argv[1:]]; main()\' ' + args
     )
