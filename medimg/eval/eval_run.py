@@ -142,6 +142,16 @@ def external_server(
     }
 
 
+def read_api_key(path: pathlib.Path | None) -> str:
+    """The API key in ``path`` (``EMPTY`` without one), the file deleted whatever the read does."""
+    if path is None:
+        return "EMPTY"
+    try:
+        return path.read_text().strip()
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def _server_env() -> dict[str, str]:
     """vLLM's clean environment, homed where this process's user may write, offline on a model already on disk."""
     env = {**vllm_server.server_env(), "HOME": os.environ["HOME"], "HF_HUB_OFFLINE": "1"}
@@ -315,6 +325,7 @@ def main() -> None:
         help="exploratory: append an instruction to report only locations and visual descriptions to the system prompt",
     )
     args = parser.parse_args()
+    api_key = read_api_key(args.server_api_key_file)
     if args.box_convention != "pixel_xy" and not args.no_tools:
         parser.error(f"--box-convention {args.box_convention} rewrites the no-tools prompt: pass --no-tools")
     if args.native_template and not args.no_tools:
@@ -369,10 +380,6 @@ def main() -> None:
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} exists and is not empty: pick another --run-id")
     model_dir, model_id = resolve_model(args.model)
-    api_key = "EMPTY"
-    if args.server_api_key_file:
-        api_key = args.server_api_key_file.read_text().strip()
-        args.server_api_key_file.unlink()
     server_info = (
         external_server(args.server_url, SERVED_NAME, terms["budgets"]["max_model_len"], model_id, 1200, api_key)
         if args.server_url
@@ -385,7 +392,8 @@ def main() -> None:
     os.environ["HF_HUB_OFFLINE"] = "1"
     out.mkdir(parents=True, exist_ok=True)
     cells = "none" if mode == "no_tools" else args.sandbox
-    evidence = credentials.require_credential_free(cells_share_this_user=cells == "local")
+    key_files = [args.out_root / credentials.API_KEY_FILE, *filter(None, [args.server_api_key_file])]
+    evidence = credentials.require_credential_free(cells_share_this_user=cells == "local", key_files=key_files)
     if cells in ("confined", "bubblewrap"):
         from medimg.eval import seed_pass  # noqa: PLC0415  in the training image only
 

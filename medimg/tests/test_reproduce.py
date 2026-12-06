@@ -243,3 +243,57 @@ def test_an_external_server_with_an_api_key_is_sent_it(server):
     assert eval_run.external_server(url, "student", 16384, HUB, 10, "k-1")["served_model"] == "org/model"
     with pytest.raises(SystemExit, match="refused the API key"):
         eval_run.external_server(url, "student", 16384, HUB, 10, "EMPTY")
+
+
+def key_file(directory, value="k-1"):
+    path = directory / ".vllm-api-key"
+    path.write_text(value)
+    path.chmod(0o600)
+    return path
+
+
+def test_eval_run_deletes_the_key_file_before_an_early_exit(tmp_path, monkeypatch):
+    out_root = tmp_path / "out"
+    (out_root / "run").mkdir(parents=True)
+    (out_root / "run" / "left.json").write_text("{}")
+    key = key_file(out_root)
+    monkeypatch.setattr(eval_run.credentials, "reexec_without_credentials", lambda module: None)
+    monkeypatch.setattr(eval_run.eval_set, "resolve", lambda reference: tmp_path)
+    monkeypatch.setattr(eval_run.eval_set, "load", lambda d: ({"name": "s"}, [{"case": "c", "image": "images/x.png"}]))
+    monkeypatch.setattr(eval_run.eval_set, "split_kind", lambda terms, rows: ("external", []))
+    monkeypatch.setattr(eval_run.contract, "require_frozen", lambda terms, found, exploratory: None)
+    argv = ["eval_run", "--model", "m", "--eval-set", "s", "--run-id", "run", "--out-root", str(out_root)]
+    monkeypatch.setattr("sys.argv", [*argv, "--server-url=http://x", f"--server-api-key-file={key}"])
+    with pytest.raises(SystemExit, match="exists and is not empty"):
+        eval_run.main()
+    assert not key.exists()
+
+
+def test_reading_the_key_deletes_its_file(tmp_path):
+    key = key_file(tmp_path, "k-2\n")
+    assert eval_run.read_api_key(key) == "k-2" and not key.exists()
+    assert eval_run.read_api_key(None) == "EMPTY"
+
+
+def test_reproduce_deletes_the_key_file_when_eval_run_raises(tmp_path, monkeypatch):
+    seen = []
+
+    def run(argv, **kwargs):
+        key = reproduce.api_key_path(tmp_path)
+        seen.append((key.read_text(), oct(key.stat().st_mode & 0o777)))
+        raise KeyboardInterrupt
+
+    monkeypatch.setenv("VLLM_API_KEY", "k-3")
+    monkeypatch.setattr(reproduce.subprocess, "run", run)
+    monkeypatch.setattr(reproduce, "_commit", lambda: "c")
+    with pytest.raises(KeyboardInterrupt):
+        reproduce.run_eval(args(out=tmp_path, vllm_url="http://x"), ["eval_run"])
+    assert seen == [("k-3", "0o600")] and not reproduce.api_key_path(tmp_path).exists()
+
+
+def test_reproduce_writes_no_key_file_without_a_server_url(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", "k-4")
+    monkeypatch.setattr(reproduce.subprocess, "run", lambda argv, **kw: argparse.Namespace(returncode=0))
+    monkeypatch.setattr(reproduce, "_commit", lambda: "c")
+    assert reproduce.run_eval(args(out=tmp_path), ["eval_run"]) == 0
+    assert not reproduce.api_key_path(tmp_path).exists()

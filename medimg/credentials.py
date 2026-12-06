@@ -7,7 +7,7 @@ import os
 import pathlib
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,8 @@ CREDENTIAL_ENV_VARS = (
 _CREDENTIAL_NAME = re.compile(r"(^|_)(TOKEN|SECRET|API_KEY|ACCESS_KEY|PASSWORD)(_|$)")
 # A container platform's service-account token, readable by any user where it is mounted.
 SERVICE_ACCOUNT_TOKEN = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+# The file medimg.eval.reproduce hands a vLLM server's API key to eval_run in, under the run's output root.
+API_KEY_FILE = ".vllm-api-key"
 
 
 def is_credential(name: str) -> bool:
@@ -90,17 +92,20 @@ def _process_scan() -> dict[str, Any]:
     return {"readable": readable, "unreadable": unreadable, "leaks": leaks}
 
 
-def require_credential_free(cells_share_this_user: bool) -> dict[str, Any]:
-    """Evidence (names only, never values) that this process holds no credential in its environment and, where its
-    tool cells run as its own user (``cells_share_this_user``), that none is in a process environment or a credential
-    cache that user can read; a sandbox that runs cells as another user is probed from a cell instead. Raises
-    ``RuntimeError`` listing what is in reach otherwise."""
+def require_credential_free(cells_share_this_user: bool, key_files: Iterable[pathlib.Path] = ()) -> dict[str, Any]:
+    """Evidence (names only, never values) that this process holds no credential in its environment, that none of
+    ``key_files`` (API-key handoff files, deleted once read) is left on disk and, where its tool cells run as its own
+    user (``cells_share_this_user``), that none is in a process environment or a credential cache that user can read; a
+    sandbox that runs cells as another user is probed from a cell instead. Raises ``RuntimeError`` listing what is in
+    reach otherwise."""
     evidence: dict[str, Any] = {
         "uid": os.getuid(),
         "environment_names": sorted(os.environ),
         "credentials_in_environment": held(os.environ),
+        "key_files_left": sorted(str(p) for p in key_files if os.path.lexists(p)),
     }
     reach = [f"this process's environment holds {name}" for name in evidence["credentials_in_environment"]]
+    reach += [f"the API-key file {path} was not deleted" for path in evidence["key_files_left"]]
     if cells_share_this_user:
         caches = [*token_files(os.environ), *token_files({"HOME": "/root"}), SERVICE_ACCOUNT_TOKEN]
         # os.path.isfile, unlike Path.is_file, answers False for a path behind a directory this user cannot enter.

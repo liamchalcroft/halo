@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from medimg import credentials
@@ -70,3 +72,14 @@ def test_cells_of_this_user_are_refused_beside_a_readable_credential_cache(tmp_p
     (tmp_path / ".modal.toml").write_text("[default]")
     with pytest.raises(RuntimeError, match="modal.toml is readable"):
         credentials.require_credential_free(cells_share_this_user=True)
+
+
+def test_an_api_key_file_left_on_disk_is_refused(tmp_path, monkeypatch):
+    for name in list(credentials.held(os.environ)):
+        monkeypatch.delenv(name)
+    left = tmp_path / credentials.API_KEY_FILE
+    left.write_text("k")
+    with pytest.raises(RuntimeError, match="was not deleted"):
+        credentials.require_credential_free(cells_share_this_user=False, key_files=[left])
+    left.unlink()
+    assert credentials.require_credential_free(cells_share_this_user=False, key_files=[left])["key_files_left"] == []

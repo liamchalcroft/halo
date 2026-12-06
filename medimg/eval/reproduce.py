@@ -22,7 +22,7 @@ import pathlib
 import subprocess
 import sys
 
-from medimg import vllm_server
+from medimg import credentials, vllm_server
 from medimg.env.host_lockdown import lock_host_for_cells
 from medimg.eval import contract, eval_run, eval_set, paired
 
@@ -44,7 +44,7 @@ def run_id(split: str, no_tools: bool, seeds: list[int] | None = None) -> str:
 
 def api_key_path(out: pathlib.Path) -> pathlib.Path:
     """Where the server's API key waits, root-only, for eval_run, which starts with no credential in its environment."""
-    return pathlib.Path(out) / ".vllm-api-key"
+    return pathlib.Path(out) / credentials.API_KEY_FILE
 
 
 def _seeds(args: argparse.Namespace) -> list[int]:
@@ -104,6 +104,19 @@ def _commit() -> str:
     return found.stdout.strip() if found.returncode == 0 else os.environ.get("HALO_EVAL_COMMIT", "unknown")
 
 
+def run_eval(args: argparse.Namespace, argv: list[str]) -> int:
+    """eval_run's exit code for ``argv``; the API key, when the run has one, waits in its root-only file only while
+    eval_run runs and is deleted whatever happens."""
+    key = api_key_path(args.out)
+    try:
+        if args.vllm_url and os.environ.get(API_KEY):
+            with os.fdopen(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                f.write(os.environ[API_KEY])
+        return subprocess.run(argv, env={**os.environ, "HALO_EVAL_COMMIT": _commit()}, cwd=contract.REPO).returncode
+    finally:
+        key.unlink(missing_ok=True)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[reproduce] %(asctime)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -152,12 +165,9 @@ def main() -> None:
         reference = str(nova)
     else:
         reference = args.eval_set or TEST_SET
-    if args.vllm_url and os.environ.get(API_KEY):
-        with os.fdopen(os.open(api_key_path(args.out), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            f.write(os.environ[API_KEY])
     argv = eval_argv(args, reference)
     logger.info("eval: %s", " ".join(argv))
-    code = subprocess.run(argv, env={**os.environ, "HALO_EVAL_COMMIT": _commit()}, cwd=contract.REPO).returncode
+    code = run_eval(args, argv)
     run = args.out / run_id(args.split, args.no_tools, _rerun_seeds(args))
     if code == 0 and args.paired_with:
         (predictions,) = run.glob("*.predictions.jsonl")
