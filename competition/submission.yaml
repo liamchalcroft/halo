@@ -41,7 +41,8 @@ description: >-
   (brain_v3b train slices, then a pool with forged lesions on healthy IXI slices) and a White Circle policy term that
   penalises naming a diagnosis the task does not ask for. On the held-out brain_v3b test split mAP30 rises from 0.21
   (base) to 32.07, on the external NOVA set from 0.02 to 26.24, and diagnosis statements fall by 13.6 points against
-  the same recipe without the White Circle term, with no detectable loss on a general-capability screen.
+  the same recipe without the White Circle term. A 400-item general-capability screen detects no loss, but it can rule
+  out only drops of about 8 to 12 points.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -61,11 +62,11 @@ base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python3 -m medimg.eval.reproduce --model liamchalcroft/brainloc-qwen3.5-4b --split test --out /tmp/brainloc-eval"
-  config: "medimg/eval/contract.toml"
-  gpus: 1
-  hardware: "H200"
-  minutes: 30
+  command: "python3 -m medimg.rl.retrain"   # as root in the Hopper image from /workspace; WHITECIRCLE_API_KEY for the last stage
+  config: "examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml"
+  gpus: 2
+  hardware: "H100"
+  minutes: 240
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -123,11 +124,15 @@ optimization:
 finetune:
   checkpoint: "liamchalcroft/brainloc-qwen3.5-4b"   # private until the final submission
   recipe: "examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml"
-  command: "modal run medimg/rl/modal_grpo.py --config examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml --run-name stage2-forged-wc-s3-25-r2-qwen3.5-4b-brain-localiser --steps 25 --gpu H100 --gpus 2 --timeout-min 180 --secrets whitecircle-halo"
+  command: "python3 -m medimg.rl.retrain"   # all four stages from Qwen/Qwen3.5-4B; --stages picks some (see notes)
   dataset: "liamchalcroft/brainloc-brain-v3b-train"   # private until the final submission
   dataset_code: "medimg/data"   # slices and pools: build_brain.py, build_forged; SFT episodes: medimg/warmstart
   generated_with: ["nebius: zai-org/GLM-5.3-Flash", "nebius: Qwen/Qwen3.8-27B"]
-  eval_command: "python3 -m medimg.eval.reproduce --model ${MODEL:-liamchalcroft/brainloc-qwen3.5-4b} --split test --out /tmp/brainloc-eval"   # MODEL=Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a scores the base model
+  eval_command: "python3 -m medimg.eval.reproduce --model ${MODEL:-liamchalcroft/brainloc-qwen3.5-4b} --split test --out /tmp/brainloc-eval"
+  # MODEL=Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a scores the base model. --seeds 0 (or any list) runs
+  # one seed of the contract run (all three by default, about 30 min on one H200). With VLLM_SERVER_URL (or --vllm-url)
+  # set, the eval uses that server instead of starting vLLM in this image; start it with the line that
+  # `python3 -m medimg.eval.reproduce --print-server-command --model "$MODEL"` prints (public vllm-0.32.0 image).
   eval_data: "liamchalcroft/brainloc-brain-v3b-test (held-out test, private until the final submission); c-i-ber/Nova@ff1a4ae4, read from its official repository, never redistributed"
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
@@ -182,8 +187,19 @@ artifacts: []       # paths with logs, traces or profiles
 agents:
   - {name: "Claude Code", model: "claude-opus-5-5"}
   - {name: "Antigravity", model: "Gemini"}
-notes: ""           # free form: anything else the judges should know
-limitations: "2D slices only, not volumes, trained on axial slices. The larger tool dependence after RL rests on one training run; two repeats of the stage-1 recipe, on different GPUs, did not show it. The White Circle term's effect on localisation depends on the training seed (NOVA mAP30 +5.67 at seed 3, -4.92 at seed 4 against the same recipe without it); its reduction of diagnosis statements replicated at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same slices and MedGemma 2 26B-A4B localise better. Test recall at IoU 0.30 is 3.3% for lesions under 0.5% of the frame. The eval command lays vLLM out from the public Halo vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0) at start when the node lacks it. Not a medical device."
+notes: >-
+  Training lineage, each stage starting from the previous one's merged weights, all inputs from
+  liamchalcroft/brainloc-brain-v3b-train@f464e26f (medimg.rl.retrain replays them with the recorded settings):
+  (1) SFT warm start, medimg/warmstart/sft_qwen3.5-4b-lora.yaml, 552 teacher episodes (export ws-tf-merged-1),
+  2 epochs, gradient accumulation 8, seed 42 (TRL default), recorded on one H200 in 20 min;
+  (2) stage 1 phase 1, qwen3.5-4b-brain-localiser-egsdpg-lora.yaml with --epistemic_gate_mode=off
+  --sdpg_beta_base=0.5, 40 steps, seed 1, recorded on 2x RTX Pro 6000 in 105 min;
+  (3) stage 1 phase 2, qwen3.5-4b-brain-localiser-off40-lora.yaml, 25 steps, seed 2, 2x RTX Pro 6000, 62 min;
+  (4) stage 2, qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml, 25 steps, seed 3, Modal H100:2, 40 min, with
+  the White Circle term (policies: whitecircle-policies-stage2-trained.json; --whitecircle-environment-id points it
+  at an environment holding them). The recorded runs used three hardware types; the one-node Hopper chain in
+  run.command has not been run end to end. Recipe configs are under examples/grpo/environmental/medimg/.
+limitations: "2D slices only, not volumes, trained on axial slices. The larger tool dependence after RL rests on one training run; two repeats of the stage-1 recipe, on different GPUs, did not show it. The White Circle term's effect on localisation depends on the training seed (NOVA mAP30 +5.67 at seed 3, -4.92 at seed 4 against the same recipe without it); its reduction of diagnosis statements replicated at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same slices and MedGemma 2 26B-A4B localise better. Test recall at IoU 0.30 is 3.3% for lesions under 0.5% of the frame. The eval command lays vLLM out from the public Halo vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0) at start when the node lacks it, unless VLLM_SERVER_URL names a server already started from that image; it then checks the served model and context length but cannot read back the chat template or parsers. Not a medical device."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

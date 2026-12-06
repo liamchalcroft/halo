@@ -32,18 +32,38 @@ seed 3.
 - NOVA, external, 906 slices, tools, mAP30: 0.02 to 26.24; mAP50: 0.0 to 11.46
 - NOVA, no tools, mAP30: 1.52 to 16.75
 - General-capability screen, percent: IFEval strict 75.0 to 71.0, IFEval loose 76.0 to 73.0, MMLU 82.0 to 80.0,
-  GSM8K 92.0 to 90.0, AI2D 82.0 to 90.0, BFCL simple 92.0 to 90.0; no difference's interval excludes zero
+  GSM8K 92.0 to 90.0, AI2D 82.0 to 90.0, BFCL simple 92.0 to 90.0; no difference's interval excludes zero, but
+  this 400-item screen can rule out only drops of about 8 to 12 points
 
 ## How to reproduce
+
+Evaluation (`finetune.eval_command`):
 
 ```bash
 python3 -m medimg.eval.reproduce --model ${MODEL:-liamchalcroft/brainloc-qwen3.5-4b} --split test --out /tmp/brainloc-eval
 ```
 
-One H200, about 30 minutes, as root in the public Halo image with the checkout at `/workspace` and no credential. One
-run covers the three sampling seeds. `MODEL=Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a` scores the base
-model; `--split nova` scores NOVA from its official repository; `--paired-with <an earlier --out>` adds the
-patient-clustered paired bootstrap.
+One H200, about 30 minutes for all three sampling seeds, as root in the public Halo image with the checkout at
+`/workspace` and no credential; `--seeds 0` runs one seed. `MODEL=Qwen/Qwen3.5-4B@851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`
+scores the base model, and `--split nova` scores NOVA. With `VLLM_SERVER_URL` set, the eval uses a server started
+beforehand from the checkout's root with the line `python3 -m medimg.eval.reproduce --print-server-command --model
+"$MODEL"` prints (the public `halo:vllm-0.32.0` image under the contract's serving flags).
+
+Training (`run.command`): `python3 -m medimg.rl.retrain`, as root in the Hopper image from `/workspace` on two GPUs,
+with `WHITECIRCLE_API_KEY` set for the last stage. It replays the four recorded stages from Qwen/Qwen3.5-4B with every
+input from the training set on the Hub. Each stage starts from the previous one's merged weights:
+
+| Stage | Recipe | Steps | Seed | Recorded on |
+|---|---|---|---|---|
+| SFT warm start | `medimg/warmstart/sft_qwen3.5-4b-lora.yaml` | 2 epochs | 42 | 1x H200, 20 min |
+| Stage 1, phase 1 | `qwen3.5-4b-brain-localiser-egsdpg-lora.yaml`, gate off | 40 | 1 | 2x RTX Pro 6000, 105 min |
+| Stage 1, phase 2 | `qwen3.5-4b-brain-localiser-off40-lora.yaml` | 25 | 2 | 2x RTX Pro 6000, 62 min |
+| Stage 2, forged + White Circle | `qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml` | 25 | 3 | Modal H100:2, 40 min |
+
+RL recipes are under `examples/grpo/environmental/medimg/`. `--stages` runs some of them, and
+`--whitecircle-environment-id` points the White Circle term at an environment holding
+`whitecircle-policies-stage2-trained.json`. The recorded runs used three hardware types, and the one-node chain has not
+been run end to end.
 
 ## What it builds on
 
@@ -58,7 +78,8 @@ the stage-1 recipe, on different GPUs, did not show it. The White Circle term's 
 training seed: NOVA mAP30 moves +5.67 at seed 3 and -4.92 at seed 4. Its reduction of diagnosis statements replicated
 at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same
 slices and MedGemma 2 26B-A4B localise better. Small lesions are often missed: test recall at IoU 0.30 is 3.3% for
-lesions under 0.5% of the frame. Not a medical device.
+lesions under 0.5% of the frame. Against an external vLLM server the eval checks the served model and context length
+but cannot read back the chat template or parsers. Not a medical device.
 
 ## Acknowledgment
 

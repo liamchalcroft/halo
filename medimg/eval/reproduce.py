@@ -1,10 +1,15 @@
 """One command that scores a model on the localiser's held-out sets under the frozen contract (medimg/eval/contract.toml)
-on one GPU with no credential: the model and eval set come from the Hub without a token, vLLM serves locally, tool cells
-run confined, and medimg.eval.eval_run's metrics (and medimg.eval.paired's difference from an earlier run) land in
---out. Run it as root in the Halo image, from the checkout at /workspace:
+on one GPU with no credential: the model and eval set come from the Hub without a token, tool cells run confined, and
+medimg.eval.eval_run's metrics (and medimg.eval.paired's difference from an earlier run) land in --out. Run it as root
+in the Halo image, from the checkout at /workspace:
 
     python3 -m medimg.eval.reproduce --model <hub id[@revision] or dir> --split test|nova --out <dir> \\
-        [--no-tools [--native-template]] [--seeds 0,1,2] [--limit N] [--paired-with <an earlier run's --out>]
+        [--no-tools [--native-template]] [--seeds 0,1,2] [--limit N] [--paired-with <an earlier run's --out>] \\
+        [--vllm-url http://host:8000]
+
+vLLM runs inside this process's image unless --vllm-url (or $VLLM_SERVER_URL) names a server already started from the
+public vLLM image with the line ``--print-server-command --model <same model>`` prints. On the test split any seed
+list is a rerun of the contract run (seeds recorded); every other term of the contract holds.
 """
 
 import argparse
@@ -15,8 +20,9 @@ import pathlib
 import subprocess
 import sys
 
+from medimg import vllm_server
 from medimg.env.host_lockdown import lock_host_for_cells
-from medimg.eval import contract, eval_set, paired
+from medimg.eval import contract, eval_run, eval_set, paired
 
 logger = logging.getLogger(__name__)
 
@@ -26,20 +32,34 @@ TEST_SET = "liamchalcroft/brainloc-brain-v3b-test@3f26396660c46bd0c0f5fb67a2c8da
 NOVA_SET_DIR = "nova-eval-set"
 
 
-def run_id(split: str, no_tools: bool) -> str:
-    return f"{split}-{'no_tools' if no_tools else 'tools'}"
+def run_id(split: str, no_tools: bool, seeds: list[int] | None = None) -> str:
+    """The run's directory under --out; a test rerun on other seeds than the contract's names them, so one --out
+    holds a judge's seed-by-seed runs side by side."""
+    name = f"{split}-{'no_tools' if no_tools else 'tools'}"
+    return name if seeds is None else f"{name}-seeds{'_'.join(map(str, seeds))}"
+
+
+def _seeds(args: argparse.Namespace) -> list[int]:
+    return [int(s) for s in args.seeds.split(",") if s.strip()]
+
+
+def _rerun_seeds(args: argparse.Namespace) -> list[int] | None:
+    seeds = _seeds(args)
+    return seeds if args.split == "test" and seeds != contract.load()["sampling"]["seeds"] else None
 
 
 def eval_argv(args: argparse.Namespace, eval_set_ref: str) -> list[str]:
-    """medimg.eval.eval_run's command for ``args``: the test split as the model's --final run, NOVA as an external set,
-    and any seed list or subset off the contract labelled exploratory; refuses a test run off the contract."""
-    seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
-    off_contract = seeds != contract.load()["sampling"]["seeds"] or bool(args.limit) or args.native_template
-    if args.split == "test" and off_contract:
+    """medimg.eval.eval_run's command for ``args``: the test split as the model's --final run (on any seeds, recorded),
+    NOVA as an external set with any seed list or subset off the contract labelled exploratory; refuses a test run
+    that is otherwise off the contract."""
+    seeds = _seeds(args)
+    if args.split == "test" and (args.limit or args.native_template):
         raise SystemExit(
-            "the test split runs whole, on the contract's seeds and serving: pass --limit, --seeds or "
-            "--native-template with --split nova"
+            "the test split runs whole, on the contract's serving: pass --limit or --native-template with --split nova"
         )
+    off_contract = args.split == "nova" and (
+        seeds != contract.load()["sampling"]["seeds"] or bool(args.limit) or args.native_template
+    )
     argv = [
         sys.executable,
         "-m",
@@ -49,15 +69,23 @@ def eval_argv(args: argparse.Namespace, eval_set_ref: str) -> list[str]:
         "--eval-set",
         eval_set_ref,
         "--run-id",
-        run_id(args.split, args.no_tools),
+        run_id(args.split, args.no_tools, _rerun_seeds(args)),
         "--out-root",
         str(args.out),
     ]
     argv += ["--no-tools"] * args.no_tools + ["--native-template"] * args.native_template
     argv += ["--final"] * (args.split == "test")
+    argv += [f"--seeds={','.join(map(str, seeds))}"] * (_rerun_seeds(args) is not None)
+    argv += [f"--server-url={args.vllm_url}"] * bool(args.vllm_url)
     if off_contract:
         argv += ["--exploratory", f"--seeds={','.join(map(str, seeds))}", f"--limit={args.limit}"]
     return argv
+
+
+def server_line(model: str) -> str:
+    """The contract's vLLM server for ``model`` (served as eval_run's ``student``), started from the public vLLM image
+    with this checkout mounted for the chat template; run it from the checkout's root."""
+    return vllm_server.docker_serve_line(model, eval_run.SERVED_NAME, contract.load()["budgets"]["max_model_len"])
 
 
 def _commit() -> str:
@@ -69,8 +97,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="[reproduce] %(asctime)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--model", required=True, help="a public Hub model id (repo[@revision]) or a local directory")
-    parser.add_argument("--split", choices=("test", "nova"), required=True)
-    parser.add_argument("--out", type=pathlib.Path, required=True, help="a directory only root may read (under /tmp)")
+    parser.add_argument("--split", choices=("test", "nova"))
+    parser.add_argument("--out", type=pathlib.Path, help="a directory only root may read (under /tmp)")
     parser.add_argument("--no-tools", action="store_true", help="one turn, no tool schema: the direct-grounding arm")
     parser.add_argument("--seeds", default=",".join(map(str, contract.load()["sampling"]["seeds"])))
     parser.add_argument("--limit", type=int, default=0, help="a seeded subset of NOVA's slices (exploratory)")
@@ -81,7 +109,23 @@ def main() -> None:
     )
     parser.add_argument("--eval-set", help="the test eval set's Hub id or a local copy (default: the published one)")
     parser.add_argument("--paired-with", type=pathlib.Path, help="an earlier run's --out on the same split and mode")
+    parser.add_argument(
+        "--vllm-url",
+        default=os.environ.get("VLLM_SERVER_URL") or None,
+        help="a vLLM server already serving --model from the --print-server-command line (default: $VLLM_SERVER_URL; "
+        "unset: vLLM runs in this image)",
+    )
+    parser.add_argument(
+        "--print-server-command",
+        action="store_true",
+        help="print the docker line that serves --model as the contract's vLLM server on port 8000, and exit",
+    )
     args = parser.parse_args()
+    if args.print_server_command:
+        sys.stdout.write(server_line(args.model) + "\n")
+        return
+    if args.split is None or args.out is None:
+        parser.error("--split and --out are required")
     if pathlib.Path("/workspace") != contract.REPO:
         raise SystemExit(f"the checkout is at {contract.REPO}: the contract's server command reads it at /workspace")
     if os.geteuid() != 0:
@@ -98,7 +142,7 @@ def main() -> None:
     argv = eval_argv(args, reference)
     logger.info("eval: %s", " ".join(argv))
     code = subprocess.run(argv, env={**os.environ, "HALO_EVAL_COMMIT": _commit()}, cwd=contract.REPO).returncode
-    run = args.out / run_id(args.split, args.no_tools)
+    run = args.out / run_id(args.split, args.no_tools, _rerun_seeds(args))
     if code == 0 and args.paired_with:
         (predictions,) = run.glob("*.predictions.jsonl")
         result = paired.compare(args.paired_with / run.name / predictions.name, predictions)

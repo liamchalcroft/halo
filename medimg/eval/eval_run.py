@@ -28,6 +28,7 @@ import pathlib
 import re
 import sys
 import time
+import urllib.request
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any
 
@@ -99,6 +100,41 @@ def _require_serving(terms: dict[str, Any], server_cmd: str) -> None:
         raise RuntimeError(f"vLLM comes from {vllm_server.VLLM_IMAGE}, the contract's from {serving['engine_image']}")
 
 
+def external_server(
+    url: str, served_name: str, max_model_len: int, model_id: dict[str, str], timeout_s: float
+) -> dict:
+    """What can be checked of a vLLM server started outside this process (``--server-url``): it answers /health within
+    ``timeout_s``, serves ``served_name`` at the contract's context length and, for a Hub model, that repository.
+    Raises ``SystemExit`` otherwise. Its chat template, parsers and engine flags come from the launch line
+    (``python3 -m medimg.eval.reproduce --print-server-command``) and cannot be read back."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            urllib.request.urlopen(f"{url}/health", timeout=5)
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise SystemExit(f"{url}/health did not answer in {timeout_s:.0f}s") from None
+            time.sleep(5)
+    with urllib.request.urlopen(f"{url}/v1/models", timeout=30) as response:
+        served = json.load(response)["data"]
+    entry = next((m for m in served if m["id"] == served_name), None)
+    if entry is None:
+        raise SystemExit(
+            f"{url} serves {[m['id'] for m in served]}, not {served_name!r}: start it with the launch line"
+        )
+    if entry.get("max_model_len") != max_model_len:
+        raise SystemExit(f"{url} serves a context of {entry.get('max_model_len')}, the contract's is {max_model_len}")
+    if "revision" in model_id and entry.get("root") != model_id["model"]:
+        raise SystemExit(f"{url} serves {entry.get('root')}, not {model_id['model']}")
+    return {
+        "url": url,
+        "served_model": entry.get("root"),
+        "max_model_len": entry["max_model_len"],
+        "unverified": "chat template, parsers and engine flags, set by the documented launch line",
+    }
+
+
 def _server_env() -> dict[str, str]:
     """vLLM's clean environment, homed where this process's user may write, offline on a model already on disk."""
     env = {**vllm_server.server_env(), "HOME": os.environ["HOME"], "HF_HUB_OFFLINE": "1"}
@@ -124,19 +160,24 @@ def evaluate(
     tool_observations: str,
     box_convention: str,
     scope_instruction: bool,
+    server_url: str | None = None,
 ) -> dict[str, Any]:
-    """Serve the model and play ``rows`` once per seed, each seed in a spawned process. Writes the predictions,
-    metrics, config and server log under ``out``; returns the metrics."""
+    """Serve the model (or use the server already at ``server_url``) and play ``rows`` once per seed, each seed in a
+    spawned process. Writes the predictions, metrics, config and any server log under ``out``; returns the metrics."""
     from medimg.eval import records, seed_pass  # noqa: PLC0415  in the training image only
 
     budgets, scoring = terms["budgets"], terms["scoring"]
-    server_cmd = vllm_server.serve_command(str(model_dir), SERVED_NAME, budgets["max_model_len"], native_template)
-    if not native_template:
-        _require_serving(terms, server_cmd)
+    if server_url:
+        server, server_cmd, url = None, f"external: {server_url}", server_url
+    else:
+        server_cmd = vllm_server.serve_command(str(model_dir), SERVED_NAME, budgets["max_model_len"], native_template)
+        if not native_template:
+            _require_serving(terms, server_cmd)
+        server, url = vllm_server.tee(server_cmd, out / "vllm.log", "vllm", _server_env(), cwd="/tmp"), vllm_server.URL
     logger.info("server: %s", server_cmd)
-    server = vllm_server.tee(server_cmd, out / "vllm.log", "vllm", _server_env(), cwd="/tmp")
     try:
-        vllm_server.wait_health(vllm_server.URL, server, 1200)
+        if server is not None:
+            vllm_server.wait_health(url, server, 1200)
         jobs = [
             seed_pass.SeedPass(
                 model=str(model_dir),
@@ -146,7 +187,7 @@ def evaluate(
                 sandbox_backend=sandbox,
                 max_turns=max_turns,
                 sampler=sampler,
-                server_url=vllm_server.URL,
+                server_url=url,
                 served_name=SERVED_NAME,
                 concurrency=concurrency,
                 seed=seed,
@@ -165,7 +206,8 @@ def evaluate(
             passes = list(pool.map(seed_pass.play_seed, jobs))
         wall = time.monotonic() - started
     finally:
-        vllm_server.stop(server)
+        if server is not None:
+            vllm_server.stop(server)
     run_contract, run_records = records.merge_seed_passes(
         [
             (job.seed, pass_contract, pass_records)
@@ -215,9 +257,19 @@ def main() -> None:
     parser.add_argument("--final", action="store_true", help="the model's one run on the sealed brain_v3b test set")
     parser.add_argument("--exploratory", action="store_true", help="allow settings off the contract; label outputs")
     parser.add_argument("--seal-claimed", type=pathlib.Path, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--server-url",
+        default=os.environ.get("VLLM_SERVER_URL") or None,
+        help="a vLLM server already serving the model as 'student' from the launch line that "
+        "`python3 -m medimg.eval.reproduce --print-server-command` prints (default: $VLLM_SERVER_URL; unset: start one)",
+    )
     terms = contract.load()
     sampling = terms["sampling"]
-    parser.add_argument("--seeds", default=",".join(map(str, sampling["seeds"])), help="exploratory only")
+    parser.add_argument(
+        "--seeds",
+        default=",".join(map(str, sampling["seeds"])),
+        help="with --final, the seeds of a rerun (recorded); otherwise exploratory",
+    )
     parser.add_argument("--temperature", type=float, default=sampling["temperature"], help="exploratory only")
     parser.add_argument("--top-p", type=float, default=sampling["top_p"], help="exploratory only")
     parser.add_argument("--top-k", type=int, default=sampling["top_k"], help="exploratory only")
@@ -261,10 +313,13 @@ def main() -> None:
     if not seeds or len(set(seeds)) != len(seeds):
         parser.error(f"--seeds takes distinct integers, got {args.seeds!r}")
     max_turns = args.max_turns or terms["modes"][mode]["max_turns"]
+    # A final run on other seeds is a rerun of the contract run (a judge's, one seed at a time or on seeds of their
+    # own): every other term holds, the seeds are recorded, and it claims a seal of its own.
+    rerun = args.final and seeds != list(sampling["seeds"])
     settings = {
         "mode": mode,
         "sandbox": args.sandbox,
-        "seeds": seeds,
+        "seeds": list(sampling["seeds"]) if rerun else seeds,
         "temperature": args.temperature,
         "top_p": args.top_p,
         "top_k": args.top_k,
@@ -300,7 +355,12 @@ def main() -> None:
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} exists and is not empty: pick another --run-id")
     model_dir, model_id = resolve_model(args.model)
-    if not pathlib.Path(vllm_server.VENV, "bin", "python").exists():
+    server_info = (
+        external_server(args.server_url, SERVED_NAME, terms["budgets"]["max_model_len"], model_id, 1200)
+        if args.server_url
+        else None
+    )
+    if not args.server_url and not pathlib.Path(vllm_server.VENV, "bin", "python").exists():
         from medimg import hf_jobs  # noqa: PLC0415  only where the vLLM environment is not laid out yet
 
         hf_jobs.install_vllm_env()
@@ -321,7 +381,8 @@ def main() -> None:
     if args.final and args.seal_claimed:
         require_seal(args.seal_claimed, args.model, args.run_id)
     elif args.final:
-        logger.info("sealed: %s", seal(args.out_root, args.model, args.run_id))
+        key = f"{args.model} seeds {','.join(map(str, seeds))}" if rerun else args.model
+        logger.info("sealed: %s", seal(args.out_root, key, args.run_id))
 
     header = {
         "run_id": args.run_id,
@@ -331,6 +392,8 @@ def main() -> None:
         "eval_set": {**set_meta, "reference": args.eval_set, "split": kind},
         "contract": contract.record(terms, found, args.exploratory),
         "commit": os.environ.get("HALO_EVAL_COMMIT", "unknown"),
+        **({"seeds_run": seeds} if rerun else {}),
+        **({"server": server_info} if server_info else {}),
     }
     metrics = evaluate(
         model_dir=model_dir,
@@ -349,6 +412,7 @@ def main() -> None:
         tool_observations=args.tool_observations,
         box_convention=args.box_convention,
         scope_instruction=args.scope_instruction,
+        server_url=args.server_url,
     )
     summary = {k: metrics[k] for k in ("validity", "throughput", "metrics", "episodes")}
     logger.info("%s", json.dumps(summary, indent=1))

@@ -1,10 +1,12 @@
 import argparse
+import http.server
 import json
+import threading
 
 import pytest
 
 from medimg import vllm_server
-from medimg.eval import eval_set, reproduce
+from medimg.eval import contract, eval_run, eval_set, reproduce
 
 
 def args(**overrides) -> argparse.Namespace:
@@ -16,6 +18,7 @@ def args(**overrides) -> argparse.Namespace:
         "native_template": False,
         "seeds": "0,1,2",
         "limit": 0,
+        "vllm_url": None,
     }
     return argparse.Namespace(**{**values, **overrides})
 
@@ -45,10 +48,107 @@ def test_a_native_template_run_on_nova_is_exploratory_and_passed_on():
     assert argv[argv.index("--run-id") + 1] == "nova-no_tools"
 
 
-@pytest.mark.parametrize("overrides", [{"limit": 16}, {"seeds": "0"}, {"no_tools": True, "native_template": True}])
+@pytest.mark.parametrize("overrides", [{"limit": 16}, {"no_tools": True, "native_template": True}])
 def test_the_test_split_off_the_contract_is_refused(overrides):
     with pytest.raises(SystemExit, match="test split runs whole"):
         reproduce.eval_argv(args(split="test", **overrides), "set")
+
+
+@pytest.mark.parametrize(("seeds", "name"), [("0", "test-tools-seeds0"), ("42,7", "test-tools-seeds42_7")])
+def test_a_test_rerun_on_other_seeds_is_final_names_its_seeds_and_is_not_exploratory(seeds, name):
+    argv = reproduce.eval_argv(args(split="test", seeds=seeds), reproduce.TEST_SET)
+    assert "--final" in argv and f"--seeds={seeds}" in argv and "--exploratory" not in argv
+    assert argv[argv.index("--run-id") + 1] == name
+
+
+def test_the_test_split_on_the_contracts_seeds_passes_no_seeds():
+    argv = reproduce.eval_argv(args(split="test"), reproduce.TEST_SET)
+    assert not any(a.startswith("--seeds") for a in argv)
+
+
+@pytest.mark.parametrize("split", ["test", "nova"])
+def test_a_vllm_url_is_passed_on_as_the_eval_runs_server(split):
+    argv = reproduce.eval_argv(args(split=split, vllm_url="http://gpu:8000"), "set")
+    assert "--server-url=http://gpu:8000" in argv
+    assert not any(a.startswith("--server-url") for a in reproduce.eval_argv(args(split=split), "set"))
+
+
+def test_the_docker_line_serves_the_contracts_server_from_its_image():
+    line = reproduce.server_line("org/model@abc123")
+    eval_run._require_serving(contract.load(), line)
+    assert f" {vllm_server.VLLM_IMAGE} " in line and "--served-model-name student" in line
+    assert "serve org/model " in line and line.endswith(" --revision abc123")
+    assert "--host 0.0.0.0 --port 8000" in line and "-v $PWD:/workspace:ro" in line
+    in_image = vllm_server.serve_command("org/model", "student", contract.load()["budgets"]["max_model_len"])
+    assert in_image.split(" serve ", 1)[1].replace("127.0.0.1", "0.0.0.0") in line
+
+
+def test_the_in_image_server_command_is_unchanged():
+    assert vllm_server.serve_command("m", "s", 16384) == (
+        "/opt/vllm-venv/bin/python -c 'import sys; from vllm.entrypoints.cli.main import main; "
+        'sys.argv = ["vllm", *sys.argv[1:]]; main()\' serve m --served-model-name s --host 127.0.0.1 --port 8000 '
+        "--gpu-memory-utilization 0.85 --dtype auto --max-model-len 16384 --reasoning-parser qwen3 --chat-template "
+        "/workspace/jinja-templates/qwen3/qwen3.5-reasoning-effort-vision.jinja --limit-mm-per-prompt "
+        '\'{"image":1,"video":0}\' --enable-auto-tool-choice --tool-call-parser qwen3_xml'
+    )
+
+
+@pytest.fixture
+def server():
+    """A stand-in for vLLM's /health and /v1/models on a local port; ``served`` sets what /v1/models lists."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        served: list[dict] = []
+
+        def do_GET(self):
+            body = b"" if self.path == "/health" else json.dumps({"data": self.served}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield Handler, f"http://127.0.0.1:{httpd.server_port}"
+    httpd.shutdown()
+
+
+HUB = {"model": "org/model", "revision": "abc"}
+
+
+def test_an_external_server_serving_the_model_at_the_contracts_context_is_accepted(server):
+    handler, url = server
+    handler.served = [{"id": "student", "root": "org/model", "max_model_len": 16384}]
+    info = eval_run.external_server(url, "student", 16384, HUB, 10)
+    assert info["served_model"] == "org/model" and info["max_model_len"] == 16384 and "unverified" in info
+
+
+@pytest.mark.parametrize(
+    ("served", "match"),
+    [
+        ({"id": "other", "root": "org/model", "max_model_len": 16384}, "not 'student'"),
+        ({"id": "student", "root": "org/model", "max_model_len": 8192}, "context of 8192"),
+        ({"id": "student", "root": "Qwen/Qwen3.5-4B", "max_model_len": 16384}, "not org/model"),
+    ],
+)
+def test_an_external_server_off_the_contract_is_refused(server, served, match):
+    handler, url = server
+    handler.served = [served]
+    with pytest.raises(SystemExit, match=match):
+        eval_run.external_server(url, "student", 16384, HUB, 10)
+
+
+def test_a_local_model_directory_skips_the_repository_check(server):
+    handler, url = server
+    handler.served = [{"id": "student", "root": "/models/x", "max_model_len": 16384}]
+    assert eval_run.external_server(url, "student", 16384, {"model": "/models/x"}, 10)["served_model"] == "/models/x"
+
+
+def test_an_external_server_that_never_answers_is_refused():
+    with pytest.raises(SystemExit, match="did not answer"):
+        eval_run.external_server("http://127.0.0.1:9", "student", 16384, HUB, 0)
 
 
 def test_the_native_template_drops_the_students_template_and_parsers():

@@ -65,17 +65,45 @@ def server_env(gpu: str = "0") -> dict:
     }
 
 
-def serve_command(model: str, served_name: str, max_model_len: int = 8192, native_template: bool = False) -> str:
-    """The GRPO rollout server's sampling flags and chat template on 127.0.0.1:8000, serving ``model`` (a Hub id or a
-    checkpoint directory) as ``served_name``, without the weight-sync flags. ``native_template`` serves a model outside
-    the Qwen3.5 family on its own chat template, with no reasoning or tool-call parser."""
+def serve_args(
+    model: str, served_name: str, max_model_len: int, native_template: bool = False, host: str = "127.0.0.1"
+) -> str:
+    """``vllm serve``'s arguments for the student: the GRPO rollout server's flags and chat template on port 8000,
+    serving ``model`` (a Hub id or a checkpoint directory) as ``served_name``, without the weight-sync flags."""
     parsers = f"--reasoning-parser qwen3 --chat-template /workspace/{CHAT_TEMPLATE} "
     tools = " --enable-auto-tool-choice --tool-call-parser qwen3_xml"
     return (
-        f"{VENV}/bin/python -c 'import sys; from vllm.entrypoints.cli.main import main; "
-        f'sys.argv = ["vllm", *sys.argv[1:]]; main()\' serve {model} --served-model-name {served_name} '
-        f"--host 127.0.0.1 --port 8000 --gpu-memory-utilization 0.85 --dtype auto --max-model-len {max_model_len} "
+        f"serve {model} --served-model-name {served_name} "
+        f"--host {host} --port 8000 --gpu-memory-utilization 0.85 --dtype auto --max-model-len {max_model_len} "
         + ("" if native_template else parsers)
         + '--limit-mm-per-prompt \'{"image":1,"video":0}\''
         + ("" if native_template else tools)
+    )
+
+
+def serve_command(model: str, served_name: str, max_model_len: int = 8192, native_template: bool = False) -> str:
+    """:func:`serve_args` run from the vLLM environment laid out in the trainer image, on 127.0.0.1:8000.
+    ``native_template`` serves a model outside the Qwen3.5 family on its own chat template, with no reasoning or
+    tool-call parser."""
+    return (
+        f"{VENV}/bin/python -c 'import sys; from vllm.entrypoints.cli.main import main; "
+        f'sys.argv = ["vllm", *sys.argv[1:]]; main()\' '
+        + serve_args(model, served_name, max_model_len, native_template)
+    )
+
+
+def docker_serve_line(model: str, served_name: str, max_model_len: int, checkout: str = "$PWD") -> str:
+    """The same server as :func:`serve_command`, started in the public vLLM image itself rather than laid out in the
+    trainer image: the image's own vLLM, patches and environment, the checkout mounted read-only at /workspace for
+    the chat template, listening on port 8000 of the host. ``model`` may pin a Hub revision as ``repo@revision``."""
+    repo, _, revision = model.partition("@")
+    env = {k: v for k, v in server_env().items() if k.startswith(("VLLM_", "PYTHONPATH", "PYTHONHASHSEED"))}
+    flags = " ".join(f"-e {k}={v}" for k, v in env.items())
+    args = serve_args(repo, served_name, max_model_len, host="0.0.0.0") + (
+        f" --revision {revision}" if revision else ""
+    )
+    return (
+        f"docker run --rm --gpus all --ipc=host -p 8000:8000 -v {checkout}:/workspace:ro {flags} "
+        f"--entrypoint python3 {VLLM_IMAGE} -c 'import sys; from vllm.entrypoints.cli.main import main; "
+        f'sys.argv = ["vllm", *sys.argv[1:]]; main()\' ' + args
     )
