@@ -70,7 +70,10 @@ input from the training set on the Hub. Each stage starts from the previous one'
 | Stage 1, phase 2 | `qwen3.5-4b-brain-localiser-off40-lora.yaml` | 25 | 2 | 2x RTX Pro 6000, 62 min |
 | Stage 2, forged + White Circle | `qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml` | 25 | 3 | Modal H100:2, 40 min |
 
-RL recipes are under `examples/grpo/environmental/medimg/`. `--stages` runs some of them, and
+RL recipes are under `examples/grpo/environmental/medimg/`. The full chain is the default. `--stages s2-forged-wc`
+retrains the final stage alone, about 40 minutes, from the published stage-1 checkpoint
+[liamchalcroft/brainloc-qwen3.5-4b-stage1](https://huggingface.co/liamchalcroft/brainloc-qwen3.5-4b-stage1).
+`--stages` runs any later part of the chain, and
 `--whitecircle-environment-id` points the White Circle term at an environment holding
 `whitecircle-policies-stage2-trained.json`. The recorded runs used three hardware types, and the one-node chain has not
 been run end to end.

@@ -7,7 +7,8 @@ checkout at /workspace, on a node with at least two GPUs (the last serves rollou
         [--whitecircle-environment-id <id>]
 
 Each stage writes /runs/<run name>/ (merged/ included), which is where the next stage's config reads its starting
-weights, so a later stage alone runs from an earlier one already on this host. s2-forged-wc scores rollouts with
+weights, so a later stage alone runs from an earlier one already on this host. ``--stages s2-forged-wc`` alone starts
+from the published stage-1 checkpoint (STAGE1) when the host has none. s2-forged-wc scores rollouts with
 White Circle: it needs WHITECIRCLE_API_KEY and an environment holding the stage-2 policies, created by
 ``halo run create-whitecircle-policies --environment-id <id> --policies
 examples/grpo/environmental/medimg/whitecircle-policies-stage2-trained.json``. The result is scored with
@@ -39,6 +40,9 @@ STAGED = pathlib.Path("/tmp/brainloc-train-set")
 LINKED = ("runs/datasets", "runs/warmstart", "data/brain_v3b", "data/forger")
 CONFIGS = "examples/grpo/environmental/medimg"
 WC_ENVIRONMENT = "ce82160c-ed1d-4681-bcee-b5468935e5a7"
+# The merged C0@25 weights (stage 1, phase 2) the final stage starts from.
+STAGE1 = "liamchalcroft/brainloc-qwen3.5-4b-stage1"
+STAGE1_REVISION = "385e1c1c533e55e72b3a3a0597ff281d54e4e6a2"
 
 
 @dataclass(frozen=True)
@@ -96,6 +100,13 @@ def stage_inputs() -> None:
         if link.is_symlink() or not link.exists():
             link.unlink(missing_ok=True)
             link.symlink_to(STAGED / relative)
+
+
+def stage_start(stage: Stage) -> None:
+    """The published stage-1 weights at the path ``stage``'s config starts from, unless the host already has them."""
+    start = pathlib.Path(yaml.safe_load((REPO / stage.config).read_text())["model_name_or_path"])
+    if not (start / "config.json").is_file():
+        snapshot_download(STAGE1, revision=STAGE1_REVISION, local_dir=start)
 
 
 def with_environment(config: str, environment_id: str, out: pathlib.Path) -> str:
@@ -167,6 +178,8 @@ def main() -> None:
         raise SystemExit("run as root from the checkout at /workspace: tool cells run as uids root locks out")
 
     stage_inputs()
+    if names[0] == "s2-forged-wc":
+        stage_start(STAGES["s2-forged-wc"])
     if not pathlib.Path(vllm_server.VENV, "bin", "python").exists():
         hf_jobs.install_vllm_env()
     subprocess.run(["bash", "-c", TILELANG_INSTALL], check=True)

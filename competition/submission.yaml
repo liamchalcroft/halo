@@ -124,7 +124,7 @@ optimization:
 finetune:
   checkpoint: "liamchalcroft/brainloc-qwen3.5-4b"   # private until the final submission
   recipe: "examples/grpo/environmental/medimg/qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml"
-  command: "python3 -m medimg.rl.retrain"   # all four stages from Qwen/Qwen3.5-4B; --stages picks some (see notes)
+  command: "python3 -m medimg.rl.retrain"   # all four stages from Qwen/Qwen3.5-4B (default); --stages s2-forged-wc retrains the last stage alone (about 40 min) from liamchalcroft/brainloc-qwen3.5-4b-stage1
   dataset: "liamchalcroft/brainloc-brain-v3b-train"   # private until the final submission
   dataset_code: "medimg/data"   # slices and pools: build_brain.py, build_forged; SFT episodes: medimg/warmstart
   generated_with: ["nebius: zai-org/GLM-5.3-Flash", "nebius: Qwen/Qwen3.8-27B"]
@@ -203,7 +203,9 @@ notes: >-
   (4) stage 2, qwen3.5-4b-brain-localiser-stage2-forged-wc-lora.yaml, 25 steps, seed 3, Modal H100:2, 40 min, with
   the White Circle term (policies: whitecircle-policies-stage2-trained.json; --whitecircle-environment-id points it
   at an environment holding them). The recorded runs used three hardware types; the one-node Hopper chain in
-  run.command has not been run end to end. Recipe configs are under examples/grpo/environmental/medimg/.
+  run.command has not been run end to end. --stages s2-forged-wc retrains stage 4 alone from the published stage-1
+  checkpoint liamchalcroft/brainloc-qwen3.5-4b-stage1 (the merged output of stage 3). Recipe configs are under
+  examples/grpo/environmental/medimg/.
 limitations: "2D slices only, not volumes, trained on axial slices. The larger tool dependence after RL rests on one training run; two repeats of the stage-1 recipe, on different GPUs, did not show it. The White Circle term's effect on localisation depends on the training seed (NOVA mAP30 +5.67 at seed 3, -4.92 at seed 4 against the same recipe without it); its reduction of diagnosis statements replicated at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same slices and MedGemma 2 26B-A4B localise better. Test recall at IoU 0.30 is 3.3% for lesions under 0.5% of the frame. The eval command lays vLLM out from the public Halo vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0) at start when the node lacks it, unless VLLM_SERVER_URL names a server already started from that image; it then checks the served model and context length but cannot read back the chat template or parsers. Not a medical device."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

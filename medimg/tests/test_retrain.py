@@ -52,3 +52,13 @@ def test_the_white_circle_environment_is_replaced_in_that_term_alone(tmp_path):
     assert {k: v for k, v in written.items() if k != "rewards"} == {
         k: v for k, v in original.items() if k != "rewards"
     }
+
+
+def test_the_final_stage_alone_starts_from_the_published_stage1_checkpoint(monkeypatch, tmp_path):
+    fetched = []
+    monkeypatch.setattr(
+        retrain, "snapshot_download", lambda repo, revision, local_dir: fetched.append((repo, local_dir))
+    )
+    retrain.stage_start(retrain.STAGES["s2-forged-wc"])
+    assert fetched == [(retrain.STAGE1, pathlib.Path(merged(retrain.STAGES["s1-c0"])))]
+    assert re.fullmatch(r"[0-9a-f]{40}", retrain.STAGE1_REVISION)
