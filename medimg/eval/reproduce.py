@@ -28,9 +28,10 @@ from medimg.eval import contract, eval_run, eval_set, paired
 
 logger = logging.getLogger(__name__)
 
-# The brain_v3b test split's eval set (312 held-out patients, 1171 slices), pinned to the revision every reported test
-# number used.
-TEST_SET = "liamchalcroft/brainloc-brain-v3b-test@3f26396660c46bd0c0f5fb67a2c8dac959e46ebf"
+# The brain_v3b test split's eval set without the 27 patients also in training under a second MSD case id (285 patients,
+# 1063 slices). The sealed runs scored the earlier revision with them (312 patients, 1171 slices, @3f263966); their
+# reported test numbers are rescored on this one.
+TEST_SET = "liamchalcroft/brainloc-brain-v3b-test@35808ef94fba8a13ef46bb1d5288c67bf6da8963"
 NOVA_SET_DIR = "nova-eval-set"
 API_KEY = "VLLM_API_KEY"
 

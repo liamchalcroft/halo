@@ -23,13 +23,14 @@ reward that penalises naming a diagnosis the task does not ask for. Evaluation r
 
 ## Result
 
-mAP30 on the brain_v3b test split, 1171 slices from 312 patients, in tools mode: 0.21 for the base model and
-32.07 for ours. Each is the mean of 3 sampling seeds at temperature 0.6, top-p 0.95 and top-k 20 on one H200; training
-seed 3.
+mAP30 on the brain_v3b test split, 1063 slices from 285 patients, in tools mode: 0.20 for the base model and
+30.90 for ours. Each is the mean of 3 sampling seeds at temperature 0.6, top-p 0.95 and top-k 20 on one H200; training
+seed 3. MSD Task01 lists some patients under two case ids, and our contamination check found 27 test patients that
+also appear in training; the published test set leaves them out. The sealed runs scored the earlier set with them
+(1171 slices, 312 patients), and their predictions on the 1063 remaining slices give the test numbers here.
 
-- brain_v3b test, mAP50: 0.11 to 17.56
-- brain_v3b test without the 27 patients that MSD lists under a second case id and that therefore also appear in
-  training (1063 slices, 285 patients), mAP30: 0.20 to 30.90; ours minus tf SFT +7.43 [+4.06, +10.02]
+- brain_v3b test, mAP50: 0.11 to 16.79
+- brain_v3b test before removing the 27 patients (1171 slices, 312 patients), mAP30: 0.21 to 32.07
 - brain_v3b test, lesion-free IXI slices with any box: 4.8% to 8.7%; the base model answers on 3% of slices
 - NOVA, external, 906 slices, tools, mAP30: 0.02 to 26.24; mAP50: 0.0 to 11.46
 - NOVA, no tools, mAP30: 1.52 to 16.75
@@ -88,14 +89,16 @@ evaluation only.
 
 ## Limits
 
-2D slices only, trained on axial slices. The test split was made by MSD case id, and MSD lists some patients
-under two ids: 27 of its 312 patients (108 slices, all MSD tumours) also appear in training, found by our own
-contamination check. Without them the test mAP30 is 30.90 instead of 32.07, and every comparison keeps its sign. NOVA
-and fresh items share no exact or near-duplicate image with training. The larger tool dependence after RL rests on one training run; two repeats of
+2D slices only, trained on axial slices. The test split was first made by MSD case id, and MSD lists some patients
+under two ids: 27 of the original 312 test patients (108 slices, all MSD tumours) also appear in training, found by our
+own contamination check after the sealed runs. The published test set removes them; with them the test mAP30 was 32.07,
+and every comparison keeps its sign either way. The test set, NOVA and fresh items share no exact or near-duplicate
+image with training apart from three test patients the review could not decide (MSD 265 and 450, MSLesSeg P4) and two
+IXI pairs it judged to be different subjects. The larger tool dependence after RL rests on one training run; two repeats of
 the stage-1 recipe, on different GPUs, did not show it. The White Circle term's effect on localisation depends on the
 training seed: NOVA mAP30 moves +5.67 at seed 3 and -4.92 at seed 4. Its reduction of diagnosis statements replicated
 at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same
-slices and MedGemma 2 26B-A4B localise better. Small lesions are often missed: test recall at IoU 0.30 is 3.3% for
+slices and MedGemma 2 26B-A4B localise better. Small lesions are often missed: test recall at IoU 0.30 is 3.4% for
 lesions under 0.5% of the frame. Against an external vLLM server the eval checks the served model and context length
 but cannot read back the chat template or parsers. Not a medical device.
 

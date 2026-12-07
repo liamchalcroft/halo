@@ -76,21 +76,21 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "mAP30 on the brain_v3b test split (1171 slices, 312 patients), tools mode; 27 test patients also appear in training under a second MSD case id, see the clean-subset point"
+  metric: "mAP30 on the brain_v3b test split (1063 slices, 285 patients; the 27 patients also in training under a second MSD case id are removed), tools mode"
   unit: "average precision at IoU 0.30, percent"
-  baseline: 0.21
-  value: 32.07
+  baseline: 0.20
+  value: 30.90
   repeats: 3        # sampling seeds 0, 1, 2 in one run; the value is their mean
   seed: 3           # the training seed of the final stage
-  conditions: "frozen contract brain-localiser-eval-v2: temperature 0.6, top-p 0.95, top-k 20, seeds 0-2, at most 8 turns, 2048 thinking and 3072 tokens per turn, max_model_len 16384, tool cells confined; 95% intervals from a patient-clustered bootstrap, 2000 resamples; one H200"
+  conditions: "frozen contract brain-localiser-eval-v2: temperature 0.6, top-p 0.95, top-k 20, seeds 0-2, at most 8 turns, 2048 thinking and 3072 tokens per turn, max_model_len 16384, tool cells confined; 95% intervals from a patient-clustered bootstrap, 2000 resamples; one H200. The sealed test runs scored the earlier 1171-slice revision of the set (@3f263966); their predictions on the 1063 slices of the published revision (@35808ef9) give the test values"
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "brain_v3b test, tools, mAP30", baseline: 0.21, value: 32.07}
-    - {label: "brain_v3b test, tools, mAP50", baseline: 0.11, value: 17.56}
-    - {label: "brain_v3b test without the 27 patients also in training (1063 slices, 285 patients), tools, mAP30", baseline: 0.20, value: 30.90}
+    - {label: "brain_v3b test, tools, mAP30", baseline: 0.20, value: 30.90}
+    - {label: "brain_v3b test, tools, mAP50", baseline: 0.11, value: 16.79}
+    - {label: "brain_v3b test before removing the 27 patients also in training (1171 slices, 312 patients, set revision 3f263966), tools, mAP30", baseline: 0.21, value: 32.07}
     - {label: "brain_v3b test, lesion-free IXI slices with any box, percent (lower is better)", baseline: 4.8, value: 8.7}
     - {label: "NOVA external, tools, mAP30", baseline: 0.02, value: 26.24}
     - {label: "NOVA external, tools, mAP50", baseline: 0.0, value: 11.46}
@@ -139,7 +139,7 @@ finetune:
   # Fresh items (an external set from SOOP and IXI patients brain_v3b never used; CPU, about 140 s; nibabel, scipy):
   #   python3 -m medimg.data.fresh_items --out /tmp/fresh --n 200 --seed 1
   #   python3 -m medimg.eval.reproduce --model ${MODEL:-liamchalcroft/brainloc-qwen3.5-4b} --split fresh --eval-set /tmp/fresh --out /tmp/brainloc-fresh
-  eval_data: "liamchalcroft/brainloc-brain-v3b-test (held-out test, private until the final submission); c-i-ber/Nova@ff1a4ae4, read from its official repository, never redistributed"
+  eval_data: "liamchalcroft/brainloc-brain-v3b-test@35808ef9 (held-out test without the 27 patients also in training, private until the final submission); c-i-ber/Nova@ff1a4ae4, read from its official repository, never redistributed"
   post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
@@ -207,7 +207,7 @@ notes: >-
   run.command has not been run end to end. --stages s2-forged-wc retrains stage 4 alone from the published stage-1
   checkpoint liamchalcroft/brainloc-qwen3.5-4b-stage1 (the merged output of stage 3). Recipe configs are under
   examples/grpo/environmental/medimg/.
-limitations: "2D slices only, not volumes, trained on axial slices. The larger tool dependence after RL rests on one training run; two repeats of the stage-1 recipe, on different GPUs, did not show it. The White Circle term's effect on localisation depends on the training seed (NOVA mAP30 +5.67 at seed 3, -4.92 at seed 4 against the same recipe without it); its reduction of diagnosis statements replicated at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same slices and MedGemma 2 26B-A4B localise better. Test recall at IoU 0.30 is 3.3% for lesions under 0.5% of the frame. The eval command lays vLLM out from the public Halo vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0) at start when the node lacks it, unless VLLM_SERVER_URL names a server already started from that image; it then checks the served model and context length but cannot read back the chat template or parsers. Not a medical device."
+limitations: "2D slices only, not volumes, trained on axial slices. The larger tool dependence after RL rests on one training run; two repeats of the stage-1 recipe, on different GPUs, did not show it. The White Circle term's effect on localisation depends on the training seed (NOVA mAP30 +5.67 at seed 3, -4.92 at seed 4 against the same recipe without it); its reduction of diagnosis statements replicated at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same slices and MedGemma 2 26B-A4B localise better. Test recall at IoU 0.30 is 3.4% for lesions under 0.5% of the frame. The eval command lays vLLM out from the public Halo vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0) at start when the node lacks it, unless VLLM_SERVER_URL names a server already started from that image; it then checks the served model and context length but cannot read back the chat template or parsers. Not a medical device."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
