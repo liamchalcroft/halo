@@ -140,7 +140,7 @@ finetune:
   #   python3 -m medimg.data.fresh_items --out /tmp/fresh --n 200 --seed 1
   #   python3 -m medimg.eval.reproduce --model ${MODEL:-liamchalcroft/brainloc-qwen3.5-4b} --split fresh --eval-set /tmp/fresh --out /tmp/brainloc-fresh
   eval_data: "liamchalcroft/brainloc-brain-v3b-test@35808ef9 (held-out test without the 27 patients also in training, private until the final submission); c-i-ber/Nova@ff1a4ae4, read from its official repository, never redistributed"
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/chalcroft_liam/status/2130214162886250978"  # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
