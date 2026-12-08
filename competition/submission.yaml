@@ -205,7 +205,9 @@ notes: >-
   the White Circle term (policies: whitecircle-policies-stage2-trained.json; --whitecircle-environment-id points it
   at an environment holding them). The recorded runs used three hardware types; the one-node Hopper chain in
   run.command has not been run end to end. --stages s2-forged-wc retrains stage 4 alone from the published stage-1
-  checkpoint liamchalcroft/brainloc-qwen3.5-4b-stage1 (the merged output of stage 3). Recipe configs are under
+  checkpoint liamchalcroft/brainloc-qwen3.5-4b-stage1 (the merged output of stage 3); run that way on 2x H100 in the
+  Halo Hopper image, it trained and merged in 43 min and scored NOVA mAP30 25.48 [20.6, 29.3] at seed 0 (the released
+  model: 27.42 at seed 0, 24.77 to 27.42 over its three seeds). Recipe configs are under
   examples/grpo/environmental/medimg/.
 limitations: "2D slices only, not volumes, trained on axial slices. The larger tool dependence after RL rests on one training run; two repeats of the stage-1 recipe, on different GPUs, did not show it. The White Circle term's effect on localisation depends on the training seed (NOVA mAP30 +5.67 at seed 3, -4.92 at seed 4 against the same recipe without it); its reduction of diagnosis statements replicated at both seeds, and a one-sentence prompt instruction reduced them further. A supervised detector trained on the same slices and MedGemma 2 26B-A4B localise better. Test recall at IoU 0.30 is 3.4% for lesions under 0.5% of the frame. The eval command lays vLLM out from the public Halo vLLM image (public.ecr.aws/whitecircle/halo:vllm-0.32.0) at start when the node lacks it, unless VLLM_SERVER_URL names a server already started from that image; it then checks the served model and context length but cannot read back the chat template or parsers. Not a medical device."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same

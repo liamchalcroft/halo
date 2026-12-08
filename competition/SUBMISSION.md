@@ -79,7 +79,9 @@ retrains the final stage alone, about 40 minutes, from the published stage-1 che
 `--stages` runs any later part of the chain, and
 `--whitecircle-environment-id` points the White Circle term at an environment holding
 `whitecircle-policies-stage2-trained.json`. The recorded runs used three hardware types, and the one-node chain has not
-been run end to end.
+been run end to end. `--stages s2-forged-wc` has: on 2x H100 in the Halo Hopper image it trained and merged in 43
+minutes, and the result scored NOVA mAP30 25.48 [20.6, 29.3] at seed 0 (the released model: 27.42 at seed 0, 24.77
+to 27.42 over its three seeds).
 
 ## What it builds on
 
