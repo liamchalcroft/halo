@@ -148,7 +148,7 @@ def run_stage(name: str, gpus: int, wandb: bool, environment_id: str) -> None:
             extra_env={"WANDB_PROJECT": WANDB_PROJECT, "WANDB_NAME": stage.run_name} if wandb else {},
             wandb=wandb,
         )
-        failed = result.get("trainer_returncode") or "merged" not in result
+        failed = result.get("trainer_returncode") or result.get("merge_returncode", 1)
     if failed:
         raise SystemExit(f"stage {name} failed: see /runs/{stage.run_name}")
 

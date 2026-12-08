@@ -62,3 +62,25 @@ def test_the_final_stage_alone_starts_from_the_published_stage1_checkpoint(monke
     retrain.stage_start(retrain.STAGES["s2-forged-wc"])
     assert fetched == [(retrain.STAGE1, pathlib.Path(merged(retrain.STAGES["s1-c0"])))]
     assert re.fullmatch(r"[0-9a-f]{40}", retrain.STAGE1_REVISION)
+
+
+# What run_colocated returns for a LoRA stage that trained and merged.
+TRAINED_AND_MERGED = {"trainer_returncode": 0, "merged_from": "/runs/x/output/checkpoint-25", "merge_returncode": 0}
+
+
+@pytest.mark.parametrize(
+    ("result", "fails"),
+    [
+        (TRAINED_AND_MERGED, False),
+        ({**TRAINED_AND_MERGED, "merge_returncode": 1}, True),
+        ({"trainer_returncode": 1}, True),
+        ({"trainer_returncode": 0}, True),
+    ],
+)
+def test_an_rl_stage_fails_unless_it_trained_and_merged(monkeypatch, result, fails):
+    monkeypatch.setattr(retrain, "run_colocated", lambda *args, **kwargs: dict(result))
+    if fails:
+        with pytest.raises(SystemExit):
+            retrain.run_stage("s2-forged-wc", 2, False, retrain.WC_ENVIRONMENT)
+    else:
+        retrain.run_stage("s2-forged-wc", 2, False, retrain.WC_ENVIRONMENT)
